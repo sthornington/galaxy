@@ -7,12 +7,20 @@ use serde::{Deserialize, Serialize};
 use crate::Vec3;
 
 const PREVIEW_PACKET_MAGIC: [u8; 4] = *b"GPKT";
-const PREVIEW_PACKET_VERSION: u32 = 2;
+pub const PREVIEW_PACKET_VERSION: u32 = 3;
+pub const PREVIEW_PACKET_HEADER_BYTES: usize = 96;
+pub const PREVIEW_PACKET_PREFIX_BYTES: usize = PREVIEW_PACKET_HEADER_BYTES + 56;
 const QUANT_MAX: f32 = 65535.0;
+pub const FLAG_POTENTIAL_ENERGY_AVAILABLE: u32 = 1;
+pub const FLAG_VELOCITIES_SYNCHRONIZED: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreviewFrame {
     pub sim_time_myr: f64,
+    #[serde(default)]
+    pub frame_sequence: u64,
+    #[serde(default)]
+    pub sampling_generation: u32,
     pub diagnostics: Diagnostics,
     pub particles: Vec<PreviewParticle>,
 }
@@ -41,6 +49,21 @@ pub struct Diagnostics {
     pub kinetic_energy: f64,
     pub estimated_potential_energy: f64,
     pub total_momentum: Vec3,
+    /// Largest accuracy-requested substep count in the latest advance.
+    #[serde(default)]
+    pub required_substeps: u32,
+    /// Actual substeps used after the configured cap.
+    #[serde(default)]
+    pub selected_substeps: u32,
+    /// Cumulative base steps whose accuracy request exceeded the cap.
+    #[serde(default)]
+    pub timestep_limited_steps: u64,
+    /// False in low-latency advance summaries: potential has not been measured.
+    #[serde(default)]
+    pub potential_energy_available: bool,
+    /// True only when velocity-based diagnostics are synchronized to positions.
+    #[serde(default)]
+    pub velocities_synchronized: bool,
 }
 
 #[repr(C)]
@@ -56,6 +79,9 @@ pub struct PreviewPacketHeader {
     pub kinetic_energy: f64,
     pub estimated_potential_energy: f64,
     pub total_momentum: [f64; 3],
+    pub frame_sequence: u64,
+    pub sampling_generation: u32,
+    pub flags: u32,
 }
 
 #[repr(C)]
@@ -126,6 +152,17 @@ pub fn encode_preview_packet_into(
             diagnostics.total_momentum.y,
             diagnostics.total_momentum.z,
         ],
+        frame_sequence: 0,
+        sampling_generation: 0,
+        flags: if diagnostics.potential_energy_available {
+            FLAG_POTENTIAL_ENERGY_AVAILABLE
+        } else {
+            0
+        } | if diagnostics.velocities_synchronized {
+            FLAG_VELOCITIES_SYNCHRONIZED
+        } else {
+            0
+        },
     };
 
     let mut position_min = [f32::INFINITY; 3];
@@ -181,16 +218,44 @@ pub fn encode_preview_packet_into(
     for particle in particles {
         let wire = PreviewWireParticle {
             position_q: [
-                quantize(particle.position_kpc[0], quant.position_min_kpc[0], quant.position_scale_kpc[0]),
-                quantize(particle.position_kpc[1], quant.position_min_kpc[1], quant.position_scale_kpc[1]),
-                quantize(particle.position_kpc[2], quant.position_min_kpc[2], quant.position_scale_kpc[2]),
+                quantize(
+                    particle.position_kpc[0],
+                    quant.position_min_kpc[0],
+                    quant.position_scale_kpc[0],
+                ),
+                quantize(
+                    particle.position_kpc[1],
+                    quant.position_min_kpc[1],
+                    quant.position_scale_kpc[1],
+                ),
+                quantize(
+                    particle.position_kpc[2],
+                    quant.position_min_kpc[2],
+                    quant.position_scale_kpc[2],
+                ),
             ],
             velocity_q: [
-                quantize(particle.velocity_kms[0], quant.velocity_min_kms[0], quant.velocity_scale_kms[0]),
-                quantize(particle.velocity_kms[1], quant.velocity_min_kms[1], quant.velocity_scale_kms[1]),
-                quantize(particle.velocity_kms[2], quant.velocity_min_kms[2], quant.velocity_scale_kms[2]),
+                quantize(
+                    particle.velocity_kms[0],
+                    quant.velocity_min_kms[0],
+                    quant.velocity_scale_kms[0],
+                ),
+                quantize(
+                    particle.velocity_kms[1],
+                    quant.velocity_min_kms[1],
+                    quant.velocity_scale_kms[1],
+                ),
+                quantize(
+                    particle.velocity_kms[2],
+                    quant.velocity_min_kms[2],
+                    quant.velocity_scale_kms[2],
+                ),
             ],
-            mass_q: quantize(particle.mass_msun.max(1.0).log2(), quant.mass_log2_min, quant.mass_log2_scale),
+            mass_q: quantize(
+                particle.mass_msun.max(1.0).log2(),
+                quant.mass_log2_min,
+                quant.mass_log2_scale,
+            ),
             // Low byte: component id. High byte (from the backend's packed
             // component word): stellar age in 6.4 Myr ticks, 255 = old.
             component: (particle.component & 0xFF) as u8,
@@ -198,6 +263,24 @@ pub fn encode_preview_packet_into(
         };
         out.extend_from_slice(bytes_of(&wire));
     }
+}
+
+/// Assign transport identity after capture, immediately before publication.
+/// Physical time can stay unchanged when a paused view changes its sampling.
+pub fn stamp_preview_packet(
+    bytes: &mut [u8],
+    frame_sequence: u64,
+    sampling_generation: u32,
+) -> anyhow::Result<()> {
+    if bytes.len() < PREVIEW_PACKET_PREFIX_BYTES
+        || bytes[..4] != PREVIEW_PACKET_MAGIC
+        || u32::from_le_bytes(bytes[4..8].try_into().unwrap()) != PREVIEW_PACKET_VERSION
+    {
+        bail!("cannot stamp an invalid preview packet");
+    }
+    bytes[80..88].copy_from_slice(&frame_sequence.to_le_bytes());
+    bytes[88..92].copy_from_slice(&sampling_generation.to_le_bytes());
+    Ok(())
 }
 
 pub fn decode_preview_packet(bytes: &[u8]) -> anyhow::Result<PreviewFrame> {
@@ -215,10 +298,7 @@ pub fn decode_preview_packet(bytes: &[u8]) -> anyhow::Result<PreviewFrame> {
         bail!("invalid preview packet magic");
     }
     if header.version != PREVIEW_PACKET_VERSION {
-        bail!(
-            "unsupported preview packet version {}",
-            header.version
-        );
+        bail!("unsupported preview packet version {}", header.version);
     }
 
     let quant_len = size_of::<PreviewPacketQuantBlock>();
@@ -244,17 +324,41 @@ pub fn decode_preview_packet(bytes: &[u8]) -> anyhow::Result<PreviewFrame> {
     let particle_stride = size_of::<PreviewWireParticle>();
     let particles = particle_bytes
         .chunks_exact(particle_stride)
-        .map(|chunk| pod_read_unaligned::<PreviewWireParticle>(chunk))
+        .map(pod_read_unaligned::<PreviewWireParticle>)
         .map(|wire| PreviewParticle {
             position_kpc: [
-                dequantize(wire.position_q[0], quant.position_min_kpc[0], quant.position_scale_kpc[0]),
-                dequantize(wire.position_q[1], quant.position_min_kpc[1], quant.position_scale_kpc[1]),
-                dequantize(wire.position_q[2], quant.position_min_kpc[2], quant.position_scale_kpc[2]),
+                dequantize(
+                    wire.position_q[0],
+                    quant.position_min_kpc[0],
+                    quant.position_scale_kpc[0],
+                ),
+                dequantize(
+                    wire.position_q[1],
+                    quant.position_min_kpc[1],
+                    quant.position_scale_kpc[1],
+                ),
+                dequantize(
+                    wire.position_q[2],
+                    quant.position_min_kpc[2],
+                    quant.position_scale_kpc[2],
+                ),
             ],
             velocity_kms: [
-                dequantize(wire.velocity_q[0], quant.velocity_min_kms[0], quant.velocity_scale_kms[0]),
-                dequantize(wire.velocity_q[1], quant.velocity_min_kms[1], quant.velocity_scale_kms[1]),
-                dequantize(wire.velocity_q[2], quant.velocity_min_kms[2], quant.velocity_scale_kms[2]),
+                dequantize(
+                    wire.velocity_q[0],
+                    quant.velocity_min_kms[0],
+                    quant.velocity_scale_kms[0],
+                ),
+                dequantize(
+                    wire.velocity_q[1],
+                    quant.velocity_min_kms[1],
+                    quant.velocity_scale_kms[1],
+                ),
+                dequantize(
+                    wire.velocity_q[2],
+                    quant.velocity_min_kms[2],
+                    quant.velocity_scale_kms[2],
+                ),
             ],
             mass_msun: dequantize(wire.mass_q, quant.mass_log2_min, quant.mass_log2_scale).exp2(),
             component: u32::from(wire.component),
@@ -264,6 +368,8 @@ pub fn decode_preview_packet(bytes: &[u8]) -> anyhow::Result<PreviewFrame> {
 
     Ok(PreviewFrame {
         sim_time_myr: header.sim_time_myr,
+        frame_sequence: header.frame_sequence,
+        sampling_generation: header.sampling_generation,
         diagnostics: Diagnostics {
             particle_count: header.particle_count,
             preview_count: header.preview_count,
@@ -276,7 +382,34 @@ pub fn decode_preview_packet(bytes: &[u8]) -> anyhow::Result<PreviewFrame> {
                 header.total_momentum[1],
                 header.total_momentum[2],
             ),
+            potential_energy_available: header.flags & FLAG_POTENTIAL_ENERGY_AVAILABLE != 0,
+            velocities_synchronized: header.flags & FLAG_VELOCITIES_SYNCHRONIZED != 0,
+            // Extended timestep telemetry travels in the session JSON summary;
+            // keep the compact v3 preview header byte-for-byte compatible.
+            ..Diagnostics::default()
         },
         particles,
     })
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+
+    #[test]
+    fn transport_identity_distinguishes_same_time_captures() {
+        assert_eq!(
+            size_of::<PreviewPacketHeader>(),
+            PREVIEW_PACKET_HEADER_BYTES
+        );
+        let mut packet = Vec::new();
+        encode_preview_packet_into(&mut packet, &Diagnostics::default(), &[]);
+        stamp_preview_packet(&mut packet, 10, 3).unwrap();
+        let first = decode_preview_packet(&packet).unwrap();
+        stamp_preview_packet(&mut packet, 11, 4).unwrap();
+        let second = decode_preview_packet(&packet).unwrap();
+        assert_eq!(first.sim_time_myr, second.sim_time_myr);
+        assert_eq!((first.frame_sequence, first.sampling_generation), (10, 3));
+        assert_eq!((second.frame_sequence, second.sampling_generation), (11, 4));
+    }
 }

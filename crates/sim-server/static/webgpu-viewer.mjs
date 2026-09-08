@@ -13,21 +13,15 @@
 // pipeline dispatches galaxy-viewer-error and the loader falls back to the
 // WebGL tier. Failures are also reported to /api/client-log.
 
-const META_BYTES = 72;
-const HEADER_BYTES = 80;
-const QUANT_BLOCK_BYTES = 56;
-const PARTICLE_STRIDE = 16;
-const PACKET_MAGIC = 0x54_4b_50_47; // "GPKT" little-endian
-const PACKET_VERSION = 2;
-const RING_SIZE = 12;
+import { PARTICLE_STRIDE, RING_SIZE, createFrameStream, updateQuality, bindViewerInteractions, bindFrameCapture, bindFieldControls } from './viewer-shared.mjs';
 const UNIFORM_BYTES = 256;
 
 // WGSL is exported so tooling (naga) can validate the shaders offline.
 export const SHADER_COMMON = /* wgsl */ `
 struct Uniforms {
   viewProj: mat4x4f,
-  posMin0: vec3f, _a: f32,
-  posScale0: vec3f, _b: f32,
+  posMin0: vec3f, componentMask: u32,
+  posScale0: vec3f, colorMode: f32,
   velMin0: vec3f, _c: f32,
   velScale0: vec3f, _d: f32,
   posMin1: vec3f, _e: f32,
@@ -92,7 +86,7 @@ fn vs(@builtin(vertex_index) vi: u32) -> VSOut {
   let component = (rc.w >> 16u) & 0xFFu;
   let age = f32((rc.w >> 24u) & 0xFFu) / 255.0;
   // Dark matter is never drawn.
-  if (component == 0u) {
+  if (component == 0u || (u.componentMask & (1u << component)) == 0u) {
     return degenerate();
   }
   let rp = prevRecords[particle];
@@ -157,12 +151,16 @@ fn vs(@builtin(vertex_index) vi: u32) -> VSOut {
     base = mix(vec3f(1.0, 0.82, 0.58), vec3f(0.60, 0.74, 1.0), temperature);
     base = mix(base, vec3f(1.0, 0.97, 0.93), 0.22);
   }
-  let color = base * (0.82 + 0.36 * h2);
+  var color = base * (0.82 + 0.36 * h2);
+  if (u.colorMode > 0.5) {
+    let radial = clamp(dot(velocity, u.forward) / 350.0, -1.0, 1.0);
+    color = mix(vec3f(0.20, 0.48, 1.0), vec3f(1.0, 0.30, 0.12), radial * 0.5 + 0.5);
+  }
 
   let perspective = clamp((u.pointScale / clip.w) * 0.18, 0.02, 3.5);
   var size: f32;
   var splatColor: vec3f;
-  var marker = 0.0;
+  var marker = select(0.0, -1.0, component == 4u);
   if (component == 3u) {
     // SMBH beacon: fixed-size cyan ring + core, unaffected by style.
     marker = 1.0;
@@ -215,7 +213,7 @@ fn fs(in: VSOut) -> @location(0) vec4f {
     let core = 0.55 * exp(-r2 * 42.0);
     return vec4f(in.color * (ring + core), 1.0);
   }
-  if (u.style > 0.5) {
+  if (u.style > 0.5 && in.marker >= 0.0) {
     return vec4f(in.color * smoothstep(1.0, 0.7, r2), 1.0);
   }
   let weight = 0.55 * exp(-r2 * 14.0) + 0.45 * exp(-r2 * 3.2);
@@ -521,6 +519,7 @@ function createViewer(canvas, restoreCanvas, sessionId) {
       state.renderScale = 0.75;
       state.renderScaleLocked = false;
     }
+    invalidate();
   }
   window.addEventListener("galaxy-render-style", onStyleChange);
 
@@ -639,6 +638,7 @@ function createViewer(canvas, restoreCanvas, sessionId) {
     bindGroupEpoch: 0,
   };
 
+  let hdrDisplayQuery = null, hdrDisplayListener = null;
   async function initGpu() {
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
     if (!adapter) {
@@ -657,6 +657,7 @@ function createViewer(canvas, restoreCanvas, sessionId) {
         ),
       },
     });
+    if (state.disposed) { device.destroy(); return; }
     gpu.device = device;
     device.lost.then((info) => {
       if (!state.disposed) {
@@ -701,10 +702,14 @@ function createViewer(canvas, restoreCanvas, sessionId) {
     // dragging the window between monitors adjusts the headroom.
     const dynRange = window.matchMedia?.("(dynamic-range: high)");
     state.displayHdr = dynRange?.matches ?? false;
-    dynRange?.addEventListener?.("change", (e) => {
+    hdrDisplayListener = (e) => {
       state.displayHdr = e.matches;
+      state.dirty = true;
+      scheduleRender();
       reportClient({ src: "webgpu-viewer", event: "display-change", dynamicRange: e.matches });
-    });
+    };
+    hdrDisplayQuery = dynRange;
+    dynRange?.addEventListener?.("change", hdrDisplayListener);
     reportClient({
       event: "webgpu-init",
       hdrActive: state.hdrActive,
@@ -959,6 +964,8 @@ function createViewer(canvas, restoreCanvas, sessionId) {
     const rect = canvas.getBoundingClientRect();
     state.cssWidth = rect.width;
     state.cssHeight = rect.height;
+    state.dirty = true;
+    scheduleRender();
   }
   const resizeObserver =
     typeof ResizeObserver === "function" ? new ResizeObserver(refreshCanvasMetrics) : null;
@@ -997,10 +1004,20 @@ function createViewer(canvas, restoreCanvas, sessionId) {
 
   // --- frame ingestion ---
 
-  function storeFrame(simTime, count, rangeView, rangeOffset, particleBytes) {
-    if (state.disposed || !gpu.device || simTime <= state.simTimeMyr + 1e-9) {
+  function storeFrame(simTime, count, rangeView, rangeOffset, particleBytes, sequence, generation) {
+    if (state.disposed || !gpu.device || sequence <= (state.frameSequence ?? -1n)) {
       return;
     }
+    if (generation !== state.samplingGeneration || simTime <= state.simTimeMyr) {
+      ringFrames = 0;
+      state.playbackSimTime = null;
+      if (generation !== state.samplingGeneration) {
+        for (const slot of ring) { slot.buffer?.destroy(); slot.buffer = null; slot.capacityBytes = 0; }
+        gpu.accumulateBindGroups.clear();
+      }
+    }
+    state.frameSequence = sequence;
+    state.samplingGeneration = generation;
     ringHead = (ringHead + 1) % RING_SIZE;
     const slot = ring[ringHead];
     for (let i = 0; i < 3; i += 1) {
@@ -1012,7 +1029,7 @@ function createViewer(canvas, restoreCanvas, sessionId) {
     slot.massLog[0] = rangeView.getFloat32(rangeOffset + 48, true);
     slot.massLog[1] = rangeView.getFloat32(rangeOffset + 52, true);
 
-    if (slot.capacityBytes < particleBytes.byteLength) {
+    if (slot.capacityBytes !== particleBytes.byteLength) {
       slot.buffer?.destroy();
       slot.buffer = gpu.device.createBuffer({
         size: particleBytes.byteLength,
@@ -1046,87 +1063,19 @@ function createViewer(canvas, restoreCanvas, sessionId) {
     captureFramingSample(slot, particleBytes);
     updateSceneBoundsFromSlot(slot);
     state.simTimeMyr = simTime;
+    state.dirty = true;
+    scheduleRender();
+    window.dispatchEvent(new CustomEvent('galaxy-render-stats', { detail: { sessionId, count, simTime, renderer: 'webgpu', hdr: state.hdrActive && state.displayHdr } }));
   }
 
-  const scheme = window.location.protocol === "https:" ? "wss" : "ws";
-  const frameUrl = `${scheme}://${window.location.host}/ws/frames/${sessionId}`;
-
-  let worker = null;
-  let inlineSocket = null;
-
-  function connectInline() {
-    inlineSocket = new WebSocket(frameUrl);
-    inlineSocket.binaryType = "arraybuffer";
-    inlineSocket.onmessage = (event) => {
-      if (state.disposed || !(event.data instanceof ArrayBuffer)) {
-        return;
-      }
-      const data = event.data;
-      if (data.byteLength < HEADER_BYTES + QUANT_BLOCK_BYTES) {
-        dispatchEvent("galaxy-viewer-error");
-        return;
-      }
-      const view = new DataView(data);
-      if (view.getUint32(0, true) !== PACKET_MAGIC || view.getUint32(4, true) !== PACKET_VERSION) {
-        dispatchEvent("galaxy-viewer-error");
-        return;
-      }
-      const count = view.getUint32(16, true);
-      if (data.byteLength !== HEADER_BYTES + QUANT_BLOCK_BYTES + count * PARTICLE_STRIDE) {
-        dispatchEvent("galaxy-viewer-error");
-        return;
-      }
-      storeFrame(
-        view.getFloat64(24, true),
-        count,
-        view,
-        HEADER_BYTES,
-        new Uint8Array(data, HEADER_BYTES + QUANT_BLOCK_BYTES, count * PARTICLE_STRIDE)
-      );
-    };
-    inlineSocket.onclose = () => {
-      if (!state.disposed) {
-        dispatchEvent("galaxy-viewer-error");
-      }
-    };
-    inlineSocket.onerror = () => {
-      if (!state.disposed) {
-        dispatchEvent("galaxy-viewer-error");
-      }
-    };
-  }
-
+  let stream = null;
   function connectStream() {
-    try {
-      worker = new Worker("/webgl-stream-worker.js?v=20260724-35");
-      worker.onmessage = (event) => {
-        if (state.disposed) {
-          return;
-        }
-        const message = event.data;
-        if (message instanceof ArrayBuffer) {
-          const view = new DataView(message);
-          const simTime = view.getFloat64(0, true);
-          const count = view.getUint32(8, true);
-          storeFrame(simTime, count, view, 16, new Uint8Array(message, META_BYTES, count * PARTICLE_STRIDE));
-          worker.postMessage(message, [message]);
-          return;
-        }
-        if (message && (message.kind === "error" || message.kind === "closed")) {
-          dispatchEvent("galaxy-viewer-error");
-        }
-      };
-      worker.onerror = () => {
-        if (!state.disposed) {
-          dispatchEvent("galaxy-viewer-error");
-        }
-      };
-      worker.postMessage({ kind: "connect", url: `${frameUrl}?delta=1` });
-    } catch (error) {
-      console.warn("frame stream worker unavailable; using inline socket", error);
-      worker = null;
-      connectInline();
-    }
+    stream = createFrameStream({
+    sessionId, onFrame: storeFrame,
+    onStatus(status) {
+      window.dispatchEvent(new CustomEvent('galaxy-stream-status', { detail: { sessionId, status } }));
+    },
+    });
   }
 
   // --- playback (identical logic to the WebGL tier) ---
@@ -1139,6 +1088,12 @@ function createViewer(canvas, restoreCanvas, sessionId) {
     state.lastRafMs = nowMs;
 
     const latest = ring[ringHead];
+    if (nowMs - state.lastArrivalWallMs > 1500) {
+      state.playbackSimTime = latest.simTime;
+      pairScratch.previous = pairScratch.current = latest;
+      pairScratch.alpha = 1;
+      return pairScratch;
+    }
     const oldest = ring[(ringHead - (ringFrames - 1) + RING_SIZE * 2) % RING_SIZE];
     const floorSlots = ringFrames > 4 ? 2 : 0;
     const playbackFloor =
@@ -1204,26 +1159,22 @@ function createViewer(canvas, restoreCanvas, sessionId) {
   }
 
   function updateAutoQuality(nowMs) {
-    if (state.renderScaleLocked) {
-      return;
-    }
-    const frameCost = state.lastRafMs > 0 ? Math.min(100, nowMs - state.lastRafMs) : 16.7;
-    state.frameCostEmaMs = state.frameCostEmaMs > 0
-      ? state.frameCostEmaMs * 0.9 + frameCost * 0.1
-      : frameCost;
-    if (state.qualityCooldown > 0) {
-      state.qualityCooldown -= 1;
-      return;
-    }
-    if (state.frameCostEmaMs > 19 && state.renderScale > 0.35) {
-      state.renderScale = Math.max(0.35, state.renderScale * 0.85);
-      state.qualityCooldown = 30;
-    } else if (state.frameCostEmaMs < 12 && state.renderScale < 1.0) {
-      state.renderScale = Math.min(1.0, state.renderScale * 1.08);
-      state.qualityCooldown = 60;
-    }
+    updateQuality(state, nowMs - (state.lastRafMs || nowMs));
   }
 
+  function scheduleRender() {
+    if (!state.disposed && !document.hidden && state.rafHandle === null)
+      state.rafHandle = window.requestAnimationFrame(render);
+  }
+  function invalidate() { state.dirty = true; scheduleRender(); }
+  function visibilityChanged() {
+    if (state.rafHandle !== null) window.cancelAnimationFrame(state.rafHandle);
+    state.rafHandle = null;
+    state.lastRafMs = 0;
+    state.refreshSamples = []; state.refreshSampleIndex = -1; state.displayIntervalMs = undefined;
+    if (!document.hidden) invalidate();
+  }
+  document.addEventListener('visibilitychange', visibilityChanged);
   function writeUniforms(pair, focalLength) {
     uniformF32.set(viewProjMatrix, 0);
     const vec = (offset, arr, w) => {
@@ -1234,6 +1185,8 @@ function createViewer(canvas, restoreCanvas, sessionId) {
     };
     vec(16, pair.previous.posMin);
     vec(20, pair.previous.posScale);
+    uniformU32[19] = fields.state.mask;
+    uniformF32[23] = fields.state.colorMode;
     vec(24, pair.previous.velMin);
     vec(28, pair.previous.velScale);
     vec(32, pair.current.posMin);
@@ -1285,10 +1238,14 @@ function createViewer(canvas, restoreCanvas, sessionId) {
   }
 
   function render(nowMs) {
-    if (state.disposed || state.renderFailed) {
+    state.rafHandle = null;
+    if (state.disposed || state.renderFailed || document.hidden) {
       return;
     }
-    state.rafHandle = window.requestAnimationFrame(render);
+    const live = nowMs - state.lastArrivalWallMs <= 1500;
+    if (!live && !state.dirty && !camera.dragging && ringFrames > 0 && state.playbackSimTime === ring[ringHead].simTime) return;
+    if (live || camera.dragging) scheduleRender();
+    state.dirty = false;
     if (!gpu.device || !gpu.accumulatePipeline) {
       return;
     }
@@ -1418,6 +1375,7 @@ function createViewer(canvas, restoreCanvas, sessionId) {
       }
 
       gpu.device.queue.submit([encoder.finish()]);
+      frameCapture.flush();
     } catch (error) {
       if (verifyFirstFrame) {
         void Promise.all([
@@ -1501,6 +1459,8 @@ function createViewer(canvas, restoreCanvas, sessionId) {
       );
     },
     dblclick: () => {
+      camera.yaw = 0.4;
+      camera.pitch = 0.9;
       camera.autoFrame = true;
       camera.distanceScale = 1.2;
       if (ringFrames > 0) {
@@ -1509,12 +1469,15 @@ function createViewer(canvas, restoreCanvas, sessionId) {
       }
     },
   };
-  canvas.addEventListener("contextmenu", handlers.contextmenu);
-  canvas.addEventListener("mousedown", handlers.mousedown);
-  window.addEventListener("mousemove", handlers.mousemove);
-  window.addEventListener("mouseup", handlers.mouseup);
-  canvas.addEventListener("wheel", handlers.wheel, { passive: false });
-  canvas.addEventListener("dblclick", handlers.dblclick);
+  const unbindInteractions = bindViewerInteractions(canvas, handlers, invalidate, (view) => {
+    if (view === 'reset') handlers.dblclick();
+    else {
+      camera.yaw = view === 'edge' ? Math.PI / 2 : 0.4;
+      camera.pitch = view === 'top' ? 1.45 : view === 'edge' ? 0.02 : 0.9;
+    }
+  });
+  const frameCapture = bindFrameCapture(canvas, invalidate);
+  const fields = bindFieldControls(invalidate);
 
   const viewer = {
     dispose() {
@@ -1522,30 +1485,14 @@ function createViewer(canvas, restoreCanvas, sessionId) {
       if (state.rafHandle !== null) {
         window.cancelAnimationFrame(state.rafHandle);
       }
-      if (worker) {
-        worker.postMessage({ kind: "disconnect" });
-        worker.terminate();
-        worker = null;
-      }
-      if (inlineSocket) {
-        inlineSocket.onmessage = null;
-        inlineSocket.onclose = null;
-        inlineSocket.onerror = null;
-        try {
-          inlineSocket.close();
-        } catch {
-          // already closed
-        }
-        inlineSocket = null;
-      }
-      canvas.removeEventListener("contextmenu", handlers.contextmenu);
-      canvas.removeEventListener("mousedown", handlers.mousedown);
-      window.removeEventListener("mousemove", handlers.mousemove);
-      window.removeEventListener("mouseup", handlers.mouseup);
-      canvas.removeEventListener("wheel", handlers.wheel);
-      canvas.removeEventListener("dblclick", handlers.dblclick);
+      stream?.dispose();
+      unbindInteractions();
+      frameCapture.dispose();
+      fields.dispose();
+      document.removeEventListener('visibilitychange', visibilityChanged);
       window.removeEventListener("galaxy-render-style", onStyleChange);
       resizeObserver?.disconnect();
+      hdrDisplayQuery?.removeEventListener?.('change', hdrDisplayListener);
       destroyTargets();
       for (const slot of ring) {
         slot.buffer?.destroy();
@@ -1567,7 +1514,7 @@ function createViewer(canvas, restoreCanvas, sessionId) {
         entries: [{ binding: 0, resource: { buffer: gpu.uniformBuffer } }],
       });
       connectStream();
-      state.rafHandle = window.requestAnimationFrame(render);
+      invalidate();
     })
     .catch((error) => {
       reportClient({

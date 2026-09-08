@@ -6,26 +6,29 @@
 // Pooled buffer layout (little-endian):
 //   [0..8)    f64 sim_time_myr
 //   [8..12)   u32 preview_count
-//   [12..16)  u32 reserved
-//   [16..72)  quant block (56 bytes, verbatim from the wire)
-//   [72..)    particle records (16 bytes each, verbatim from the wire)
-const META_BYTES = 72;
-const HEADER_BYTES = 80;
+//   [12..16)  u32 dropped delivery count
+//   [16..24)  u64 frame sequence
+//   [24..28)  u32 sampling generation
+//   [28..32)  u32 reserved
+//   [32..88)  quant block (56 bytes, verbatim from the wire)
+//   [88..)    particle records (16 bytes each, verbatim from the wire)
+const META_BYTES = 88;
+const HEADER_BYTES = 96;
 const QUANT_BLOCK_BYTES = 56;
 const PARTICLE_STRIDE = 16;
 const PACKET_MAGIC = 0x54_4b_50_47; // "GPKT"
-const PACKET_VERSION = 2;
+const PACKET_VERSION = 3;
 const PACKET_PREFIX_BYTES = HEADER_BYTES + QUANT_BLOCK_BYTES;
 const DELTA_MAGIC = 0x4c_44_50_47; // "GPDL"
-const DELTA_VERSION = 2;
+const DELTA_VERSION = 3;
 const DELTA_HEADER_BYTES = 32;
-const POOL_SIZE = 4;
+const POOL_SIZE = 2;
 
 let socket = null;
 const pool = [];
 let poolBufferBytes = 0;
-let lastSimTime = -Infinity;
-let lastDecodedSimTime = -Infinity;
+let lastSequence = -1n;
+let lastDecodedSequence = -1n;
 let dropped = 0;
 let referenceFrames = [null, null];
 let referenceIndex = 0;
@@ -33,9 +36,9 @@ let referenceBytes = 0;
 let referenceReady = false;
 
 function ensurePool(payloadBytes) {
-  // 16 bytes of frame meta, then the quant block + particle records verbatim.
-  const needed = 16 + payloadBytes;
-  if (needed > poolBufferBytes) {
+  // 32 bytes of frame meta, then the quant block + particle records verbatim.
+  const needed = 32 + payloadBytes;
+  if (needed !== poolBufferBytes) {
     pool.length = 0;
     poolBufferBytes = needed;
     for (let i = 0; i < POOL_SIZE; i += 1) {
@@ -74,12 +77,14 @@ function validateFullFrame(data) {
   if (data.byteLength !== HEADER_BYTES + payloadBytes) {
     return null;
   }
-  return { previewCount, simTime, payloadBytes };
+  if (!Number.isFinite(simTime)) return null;
+  return { previewCount, simTime, payloadBytes,
+    sequence: view.getBigUint64(80, true), generation: view.getUint32(88, true) };
 }
 
 function forwardFrame(data, frame) {
-  const { previewCount, simTime, payloadBytes } = frame;
-  if (simTime <= lastSimTime + 1e-9) {
+  const { previewCount, simTime, payloadBytes, sequence, generation } = frame;
+  if (sequence <= lastSequence) {
     return;
   }
 
@@ -91,14 +96,16 @@ function forwardFrame(data, frame) {
     dropped += 1;
     return;
   }
-  lastSimTime = simTime;
+  lastSequence = sequence;
 
   const out = new DataView(buffer);
   out.setFloat64(0, simTime, true);
   out.setUint32(8, previewCount, true);
   out.setUint32(12, dropped, true);
-  // Quant block lands at offset 16, particle records at META_BYTES (72).
-  new Uint8Array(buffer, 16, payloadBytes).set(
+  out.setBigUint64(16, sequence, true);
+  out.setUint32(24, generation, true);
+  out.setUint32(28, 0, true);
+  new Uint8Array(buffer, 32, payloadBytes).set(
     new Uint8Array(data, HEADER_BYTES, payloadBytes)
   );
   postMessage(buffer, [buffer]);
@@ -110,7 +117,7 @@ function acceptKeyframe(data) {
     reportPacketError("bad keyframe");
     return false;
   }
-  if (frame.simTime <= lastDecodedSimTime + 1e-9) {
+  if (referenceReady && frame.sequence <= lastDecodedSequence) {
     return true;
   }
 
@@ -119,7 +126,7 @@ function acceptKeyframe(data) {
   new Uint8Array(referenceFrames[nextIndex]).set(new Uint8Array(data));
   referenceIndex = nextIndex;
   referenceReady = true;
-  lastDecodedSimTime = frame.simTime;
+  lastDecodedSequence = frame.sequence;
   forwardFrame(referenceFrames[referenceIndex], frame);
   return true;
 }
@@ -134,7 +141,7 @@ function acceptDelta(data) {
   const positionBits = header.getUint8(12);
   const velocityBits = header.getUint8(13);
   const massBits = header.getUint8(14);
-  const baseSimTime = header.getFloat64(16, true);
+  const baseSequence = header.getBigUint64(16, true);
   const fullFrameBytes = header.getUint32(24, true);
   const payloadBytes = header.getUint32(28, true);
   const expectedBits =
@@ -162,7 +169,7 @@ function acceptDelta(data) {
 
   const previous = referenceFrames[referenceIndex];
   const previousView = new DataView(previous);
-  if (previousView.getFloat64(24, true) !== baseSimTime) {
+  if (previousView.getBigUint64(80, true) !== baseSequence) {
     reportPacketError("delta base mismatch");
     return false;
   }
@@ -178,7 +185,13 @@ function acceptDelta(data) {
     return false;
   }
   const simTime = prefix.getFloat64(24, true);
-  if (simTime <= lastDecodedSimTime + 1e-9) {
+  const sequence = prefix.getBigUint64(80, true);
+  const generation = prefix.getUint32(88, true);
+  if (!Number.isFinite(simTime) || generation !== previousView.getUint32(88, true)) {
+    reportPacketError("delta generation mismatch");
+    return false;
+  }
+  if (sequence <= lastDecodedSequence) {
     return true;
   }
 
@@ -249,10 +262,12 @@ function acceptDelta(data) {
   }
 
   referenceIndex = nextIndex;
-  lastDecodedSimTime = simTime;
+  lastDecodedSequence = sequence;
   forwardFrame(next, {
     previewCount,
     simTime,
+    sequence,
+    generation,
     payloadBytes: QUANT_BLOCK_BYTES + previewCount * PARTICLE_STRIDE,
   });
   return true;
@@ -292,12 +307,19 @@ onmessage = (event) => {
     // A pooled buffer coming home; only readmit current-generation sizes.
     if (message.byteLength === poolBufferBytes) {
       pool.push(message);
+      // Delivery can outrun rendering and then stop (pause/step). Forward the
+      // latest decoded state as soon as a buffer returns; waiting for another
+      // socket packet would strand that final state indefinitely.
+      if (referenceReady && lastDecodedSequence > lastSequence) {
+        const latest = referenceFrames[referenceIndex];
+        forwardFrame(latest, validateFullFrame(latest));
+      }
     }
     return;
   }
   if (message && message.kind === "connect") {
-    lastSimTime = -Infinity;
-    lastDecodedSimTime = -Infinity;
+    lastSequence = -1n;
+    lastDecodedSequence = -1n;
     dropped = 0;
     referenceReady = false;
     socket = new WebSocket(message.url);

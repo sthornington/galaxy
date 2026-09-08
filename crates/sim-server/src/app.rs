@@ -1,20 +1,27 @@
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
+    body::Body,
     extract::{
         Path, Query, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    http::StatusCode,
+    http::{Request, StatusCode, header},
+    middleware::{self, Next},
     response::IntoResponse,
     routing::{get, post},
 };
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use sim_core::preview::{PREVIEW_PACKET_PREFIX_BYTES, PREVIEW_PACKET_VERSION};
 use sim_core::{MergerPreset, SimulationConfig, built_in_presets, decode_preview_packet};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
-use tower_http::{cors::CorsLayer, services::ServeDir, trace::TraceLayer};
+use tower_http::{
+    services::{ServeDir, ServeFile},
+    trace::TraceLayer,
+};
 use tracing::{error, warn};
 use uuid::Uuid;
 
@@ -23,11 +30,13 @@ use crate::session::{
     SessionRegistry, SessionSummary,
 };
 
-const PREVIEW_PACKET_PREFIX_BYTES: usize = 80 + 56;
 const PREVIEW_PARTICLE_BYTES: usize = 16;
 const PREVIEW_DELTA_HEADER_BYTES: usize = 32;
-const PREVIEW_DELTA_VERSION: u32 = 2;
+const PREVIEW_DELTA_VERSION: u32 = 3;
 const PREVIEW_DELTA_KEYFRAME_INTERVAL: u32 = 64;
+const SOCKET_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+const FRAME_ACK_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_FRAME_VIEWERS: usize = crate::session::MAX_FRAME_VIEWERS;
 
 #[derive(Default)]
 struct PreviewDeltaEncoder {
@@ -61,10 +70,10 @@ impl PreviewDeltaEncoder {
     }
 }
 
-fn preview_frame_layout(frame: &[u8]) -> Option<(usize, f64)> {
+fn preview_frame_layout(frame: &[u8]) -> Option<(usize, u64, u32)> {
     if frame.len() < PREVIEW_PACKET_PREFIX_BYTES
         || &frame[..4] != b"GPKT"
-        || u32::from_le_bytes(frame[4..8].try_into().ok()?) != 2
+        || u32::from_le_bytes(frame[4..8].try_into().ok()?) != PREVIEW_PACKET_VERSION
     {
         return None;
     }
@@ -74,8 +83,9 @@ fn preview_frame_layout(frame: &[u8]) -> Option<(usize, f64)> {
     if frame.len() != expected {
         return None;
     }
-    let sim_time = f64::from_le_bytes(frame[24..32].try_into().ok()?);
-    Some((count, sim_time))
+    let sequence = u64::from_le_bytes(frame[80..88].try_into().ok()?);
+    let generation = u32::from_le_bytes(frame[88..92].try_into().ok()?);
+    Some((count, sequence, generation))
 }
 
 fn signed_bits_required(max_magnitude: u32) -> u8 {
@@ -104,9 +114,9 @@ fn append_signed_bits(
 }
 
 fn encode_preview_delta(previous: &[u8], current: &[u8]) -> Option<Vec<u8>> {
-    let (previous_count, previous_sim_time) = preview_frame_layout(previous)?;
-    let (current_count, _) = preview_frame_layout(current)?;
-    if previous_count != current_count {
+    let (previous_count, previous_sequence, previous_generation) = preview_frame_layout(previous)?;
+    let (current_count, _, current_generation) = preview_frame_layout(current)?;
+    if previous_count != current_count || previous_generation != current_generation {
         return None;
     }
 
@@ -158,7 +168,7 @@ fn encode_preview_delta(previous: &[u8], current: &[u8]) -> Option<Vec<u8>> {
     out.push(velocity_bits);
     out.push(mass_bits);
     out.push(0_u8);
-    out.extend_from_slice(&previous_sim_time.to_le_bytes());
+    out.extend_from_slice(&previous_sequence.to_le_bytes());
     out.extend_from_slice(&(current.len() as u32).to_le_bytes());
     out.extend_from_slice(&(payload_bytes as u32).to_le_bytes());
     out.extend_from_slice(&current[..PREVIEW_PACKET_PREFIX_BYTES]);
@@ -200,24 +210,70 @@ fn encode_preview_delta(previous: &[u8], current: &[u8]) -> Option<Vec<u8>> {
 
 #[derive(Clone)]
 pub struct AppState {
+    pub(crate) lab: crate::lab::LabRegistry,
     presets: Vec<MergerPreset>,
     sessions: SessionRegistry,
     static_dir: PathBuf,
+    access_token: Option<String>,
+    session_cookie: String,
+    session_cookie_name: String,
+    allowed_origins: Vec<String>,
 }
 
 impl AppState {
     pub fn new() -> Self {
         Self {
+            lab: crate::lab::LabRegistry::default(),
             presets: built_in_presets(),
             sessions: SessionRegistry::default(),
-            static_dir: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("static"),
+            static_dir: std::env::var_os("SIM_STATIC_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("static")),
+            access_token: std::env::var("SIM_ACCESS_TOKEN")
+                .ok()
+                .filter(|token| !token.is_empty()),
+            session_cookie: Uuid::new_v4().simple().to_string(),
+            session_cookie_name: std::env::var("SIM_SESSION_COOKIE_NAME")
+                .ok()
+                .filter(|name| {
+                    !name.is_empty()
+                        && name.len() <= 64
+                        && name
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                })
+                .unwrap_or_else(|| "galaxy_session".into()),
+            allowed_origins: std::env::var("SIM_ALLOWED_ORIGINS")
+                .unwrap_or_default()
+                .split(',')
+                .map(str::trim)
+                .filter(|origin| !origin.is_empty())
+                .map(str::to_string)
+                .collect(),
         }
+    }
+
+    pub fn with_snapshot_root(root: PathBuf) -> Self {
+        Self {
+            sessions: SessionRegistry::with_snapshot_root(root),
+            ..Self::new()
+        }
+    }
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
 async fn client_log(body: String) -> axum::http::StatusCode {
     let mut trimmed = body;
-    trimmed.truncate(2000);
+    let mut boundary = trimmed.len().min(2000);
+    while !trimmed.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    trimmed.truncate(boundary);
     warn!(target: "client", "browser report: {trimmed}");
     axum::http::StatusCode::NO_CONTENT
 }
@@ -225,8 +281,15 @@ async fn client_log(body: String) -> axum::http::StatusCode {
 pub fn router(state: Arc<AppState>) -> Router {
     let static_dir = state.static_dir.clone();
     Router::new()
+        .merge(crate::lab::router())
+        .route("/api/health", get(health))
+        .route("/api/auth", post(authenticate))
         .route("/api/presets", get(list_presets))
         .route("/api/sessions", get(list_sessions))
+        .route("/api/checkpoints", get(list_checkpoints))
+        .route("/api/checkpoints/import", post(import_checkpoint))
+        .route("/api/checkpoints/{id}/resume", post(resume_checkpoint))
+        .route("/api/checkpoints/{id}/export", get(export_checkpoint))
         .route("/api/session", post(create_session))
         .route("/api/session/{id}", get(get_session))
         .route("/api/session/{id}/pause", post(pause_session))
@@ -242,9 +305,131 @@ pub fn router(state: Arc<AppState>) -> Router {
             axum::http::header::CACHE_CONTROL,
             axum::http::HeaderValue::from_static("no-cache"),
         ))
-        .layer(CorsLayer::permissive())
+        .layer(middleware::from_fn_with_state(state.clone(), access_policy))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+async fn health(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "status": "ok",
+        "server_version": env!("CARGO_PKG_VERSION"),
+        "build_revision": option_env!("SIM_BUILD_REVISION"),
+        "preview_packet_version": PREVIEW_PACKET_VERSION,
+        "preview_delta_version": PREVIEW_DELTA_VERSION,
+        "lab_packet_version": 1,
+        "backend": "cuda",
+        "backend_initialization": "on_session_create",
+        "authentication_required": state.access_token.is_some(),
+        "capabilities": ["binary_preview", "delta_preview", "frame_sequences", "durable_snapshots", "restart_checkpoints", "checkpoint_history", "checkpoint_export", "checkpoint_import", "numerical_studio", "cuda_aerodynamics", "experimental_cuda_liquids", "cuda_incompressible_liquids"],
+        "unsupported_features": ["weak_field_mesh", "observer_effects", "per_smbh_substeps"]
+    }))
+}
+
+fn constant_time_equal(left: &str, right: &str) -> bool {
+    left.len() == right.len()
+        && left
+            .bytes()
+            .zip(right.bytes())
+            .fold(0_u8, |different, (a, b)| different | (a ^ b))
+            == 0
+}
+
+async fn access_policy(
+    State(state): State<Arc<AppState>>,
+    request: Request<Body>,
+    next: Next,
+) -> axum::response::Response {
+    let path = request.uri().path();
+    if path.starts_with("/api/") || path.starts_with("/ws/") {
+        if let Some(origin) = request.headers().get(header::ORIGIN) {
+            let origin = origin.to_str().unwrap_or_default();
+            let same_origin = origin.parse::<axum::http::Uri>().ok().is_some_and(|uri| {
+                matches!(uri.scheme_str(), Some("http" | "https"))
+                    && uri.authority().is_some_and(|authority| {
+                        request
+                            .headers()
+                            .get(header::HOST)
+                            .and_then(|host| host.to_str().ok())
+                            == Some(authority.as_str())
+                    })
+            });
+            if !same_origin
+                && !state
+                    .allowed_origins
+                    .iter()
+                    .any(|allowed| allowed == origin)
+            {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({"error": "cross-origin access is not allowed"})),
+                )
+                    .into_response();
+            }
+        }
+        if let Some(expected) = state.access_token.as_deref() {
+            let public = matches!(path, "/api/health" | "/api/auth");
+            let bearer = request
+                .headers()
+                .get(header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.strip_prefix("Bearer "));
+            let cookie = request
+                .headers()
+                .get(header::COOKIE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|cookies| {
+                    cookies.split(';').find_map(|cookie| {
+                        let (name, value) = cookie.trim().split_once('=')?;
+                        (name == state.session_cookie_name).then_some(value)
+                    })
+                });
+            if !public
+                && !bearer.is_some_and(|token| constant_time_equal(token, expected))
+                && !cookie.is_some_and(|cookie| constant_time_equal(cookie, &state.session_cookie))
+            {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(serde_json::json!({"error": "authentication required"})),
+                )
+                    .into_response();
+            }
+        }
+    }
+    next.run(request).await
+}
+
+#[derive(Deserialize)]
+struct AuthenticationRequest {
+    token: String,
+}
+
+async fn authenticate(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<AuthenticationRequest>,
+) -> axum::response::Response {
+    if state
+        .access_token
+        .as_deref()
+        .is_some_and(|expected| !constant_time_equal(expected, &request.token))
+    {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "invalid access token"})),
+        )
+            .into_response();
+    }
+    (
+        StatusCode::NO_CONTENT,
+        [(
+            header::SET_COOKIE,
+            format!(
+                "{}={}; Path=/; HttpOnly; SameSite=Strict; Max-Age=43200",
+                state.session_cookie_name, state.session_cookie
+            ),
+        )],
+    )
+        .into_response()
 }
 
 #[derive(Debug, Serialize)]
@@ -272,6 +457,114 @@ async fn list_presets(State(state): State<Arc<AppState>>) -> Json<Vec<PresetResp
 
 async fn list_sessions(State(state): State<Arc<AppState>>) -> Json<Vec<SessionSummary>> {
     Json(state.sessions.list())
+}
+
+async fn list_checkpoints(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Vec<sim_core::snapshot::CheckpointMetadata>>, AppError> {
+    let registry = state.sessions.clone();
+    let checkpoints = tokio::task::spawn_blocking(move || registry.checkpoints())
+        .await
+        .map_err(|error| anyhow::anyhow!("checkpoint listing task failed: {error}"))??;
+    Ok(Json(checkpoints))
+}
+
+async fn import_checkpoint(
+    State(state): State<Arc<AppState>>,
+    request: Request<Body>,
+) -> Result<Json<sim_core::snapshot::CheckpointMetadata>, AppError> {
+    let registry = state.sessions.clone();
+    let upload = tokio::task::spawn_blocking(move || registry.prepare_upload())
+        .await
+        .map_err(|error| anyhow::anyhow!("upload admission failed: {error}"))??;
+    if request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|length| length.to_str().ok())
+        .and_then(|length| length.parse::<u64>().ok())
+        .is_some_and(|length| length > upload.max_bytes)
+    {
+        return Err(AppError::PayloadTooLarge(
+            "checkpoint upload exceeds available storage or the 8 GiB payload limit".into(),
+        ));
+    }
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&upload.path)
+        .await
+        .map_err(anyhow::Error::from)?;
+    let mut body = request.into_body().into_data_stream();
+    let mut bytes = 0_u64;
+    loop {
+        let chunk = tokio::time::timeout(Duration::from_secs(30), body.next())
+            .await
+            .map_err(|_| {
+                AppError::BadRequest("checkpoint upload stalled; partial upload discarded".into())
+            })?;
+        let Some(chunk) = chunk else {
+            break;
+        };
+        let chunk = chunk
+            .map_err(|error| AppError::BadRequest(format!("checkpoint upload failed: {error}")))?;
+        bytes += chunk.len() as u64;
+        if bytes > upload.max_bytes {
+            return Err(AppError::PayloadTooLarge(
+                "checkpoint upload exceeds available storage".into(),
+            ));
+        }
+        file.write_all(&chunk).await.map_err(anyhow::Error::from)?;
+    }
+    file.flush().await.map_err(anyhow::Error::from)?;
+    file.sync_all().await.map_err(anyhow::Error::from)?;
+    drop(file);
+    let registry = state.sessions.clone();
+    let metadata = tokio::task::spawn_blocking(move || {
+        let result = registry.import_checkpoint(&upload.path);
+        drop(upload);
+        result
+    })
+    .await
+    .map_err(|error| anyhow::anyhow!("checkpoint import task failed: {error}"))??;
+    Ok(Json(metadata))
+}
+
+async fn resume_checkpoint(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<SessionSummary>, AppError> {
+    let registry = state.sessions.clone();
+    let summary = tokio::task::spawn_blocking(move || registry.resume_checkpoint(id))
+        .await
+        .map_err(|error| anyhow::anyhow!("checkpoint resume task failed: {error}"))??;
+    Ok(Json(summary))
+}
+
+async fn export_checkpoint(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+    request: Request<Body>,
+) -> Result<axum::response::Response, AppError> {
+    let registry = state.sessions.clone();
+    let path = tokio::task::spawn_blocking(move || registry.checkpoint_export(id))
+        .await
+        .map_err(|error| anyhow::anyhow!("checkpoint export task failed: {error}"))??;
+    let mut response = ServeFile::new(path)
+        .try_call(request)
+        .await
+        .map_err(anyhow::Error::from)?
+        .map(Body::new);
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/octet-stream"),
+    );
+    response.headers_mut().insert(
+        header::CONTENT_DISPOSITION,
+        format!("attachment; filename=\"galaxy-{id}.galaxy\"")
+            .parse()
+            .unwrap(),
+    );
+    Ok(response)
 }
 
 #[derive(Debug, Deserialize)]
@@ -307,10 +600,10 @@ async fn create_session(
         seed: request.seed.unwrap_or(42),
         preview_particle_budget: request.preview_particle_budget,
     };
-    let sessions = state.sessions.clone();
-    let summary = tokio::task::spawn_blocking(move || sessions.create(params))
+    let registry = state.sessions.clone();
+    let summary = tokio::task::spawn_blocking(move || registry.create(params))
         .await
-        .map_err(|error| AppError::Internal(anyhow::anyhow!("session creation task failed to join: {error}")))??;
+        .map_err(|error| anyhow::anyhow!("session admission task failed: {error}"))??;
 
     Ok(Json(summary))
 }
@@ -404,9 +697,22 @@ async fn ws_frames(
         .sessions
         .handle(id)
         .ok_or_else(|| AppError::NotFound(format!("unknown session `{id}`")))?;
+    let permit = Arc::clone(&session.frame_slots)
+        .try_acquire_owned()
+        .map_err(|_| {
+            AppError::Capacity(format!(
+                "session has reached its {MAX_FRAME_VIEWERS}-viewer limit"
+            ))
+        })?;
     let as_json = query.format.as_deref() == Some("json");
     let use_delta = !as_json && query.delta == Some(1);
-    Ok(ws.on_upgrade(move |socket| frame_socket(socket, session, as_json, use_delta)))
+    Ok(ws
+        .max_message_size(4096)
+        .max_frame_size(4096)
+        .on_upgrade(move |socket| async move {
+            let _permit = permit;
+            frame_socket(socket, session, as_json, use_delta).await;
+        }))
 }
 
 async fn ws_control(
@@ -418,7 +724,10 @@ async fn ws_control(
         .sessions
         .handle(id)
         .ok_or_else(|| AppError::NotFound(format!("unknown session `{id}`")))?;
-    Ok(ws.on_upgrade(move |socket| control_socket(socket, session)))
+    Ok(ws
+        .max_message_size(4096)
+        .max_frame_size(4096)
+        .on_upgrade(move |socket| control_socket(socket, session)))
 }
 
 /// Sends one frame in the negotiated encoding. Returns Ok(false) when the
@@ -429,17 +738,15 @@ async fn send_frame(
     as_json: bool,
     use_delta: bool,
     delta_encoder: &mut PreviewDeltaEncoder,
-) -> Result<bool, axum::Error> {
+) -> anyhow::Result<bool> {
     if as_json {
         match decode_preview_packet(frame) {
             Ok(decoded) => {
-                socket
-                    .send(Message::Text(
-                        serde_json::to_string(&decoded)
-                            .unwrap_or_else(|_| "{}".to_string())
-                            .into(),
-                    ))
-                    .await?;
+                send_socket(
+                    socket,
+                    Message::Text(serde_json::to_string(&decoded)?.into()),
+                )
+                .await?;
                 Ok(true)
             }
             Err(error) => {
@@ -453,9 +760,16 @@ async fn send_frame(
         } else {
             frame.clone()
         };
-        socket.send(Message::Binary(wire_frame)).await?;
+        send_socket(socket, Message::Binary(wire_frame)).await?;
         Ok(true)
     }
+}
+
+async fn send_socket(socket: &mut WebSocket, message: Message) -> anyhow::Result<()> {
+    tokio::time::timeout(SOCKET_SEND_TIMEOUT, socket.send(message))
+        .await
+        .map_err(|_| anyhow::anyhow!("websocket send timed out"))??;
+    Ok(())
 }
 
 async fn frame_socket(
@@ -467,8 +781,14 @@ async fn frame_socket(
     // Subscribe before sending the cached frame so a frame published in
     // between is not lost.
     let mut receiver = session.subscribe_frames();
+    let mut terminal = session.terminal_tx.subscribe();
+    if *terminal.borrow() {
+        return;
+    }
     let mut delta_encoder = PreviewDeltaEncoder::default();
     let mut client_ready = true;
+    let mut last_sent_sequence = 0;
+    let mut last_sent_at = tokio::time::Instant::now();
     if let Some(frame) = session.latest_frame() {
         if send_frame(&mut socket, &frame, as_json, use_delta, &mut delta_encoder)
             .await
@@ -477,10 +797,20 @@ async fn frame_socket(
             return;
         }
         client_ready = !use_delta;
+        last_sent_at = tokio::time::Instant::now();
+        last_sent_sequence = preview_frame_layout(&frame).map_or(0, |(_, sequence, _)| sequence);
     }
 
     loop {
         tokio::select! {
+            _ = tokio::time::sleep_until(last_sent_at + FRAME_ACK_TIMEOUT), if use_delta && !client_ready => {
+                let _ = send_socket(&mut socket, Message::Close(None)).await;
+                return;
+            }
+            _ = terminal.changed() => {
+                let _ = send_socket(&mut socket, Message::Close(None)).await;
+                return;
+            }
             // Drive the read side too: without it, client close frames are
             // never observed and disconnected viewers leak tasks while the
             // session is paused (no broadcasts to fail on).
@@ -493,6 +823,12 @@ async fn frame_socket(
                             "resync" => {
                                 delta_encoder.reset();
                                 client_ready = true;
+                                if let Some(frame) = session.latest_frame() {
+                                    if send_frame(&mut socket, &frame, as_json, use_delta, &mut delta_encoder).await.is_err() { return; }
+                                    last_sent_sequence = preview_frame_layout(&frame).map_or(0, |(_, sequence, _)| sequence);
+                                    client_ready = false;
+                                    last_sent_at = tokio::time::Instant::now();
+                                }
                             }
                             _ => {}
                         }
@@ -519,6 +855,8 @@ async fn frame_socket(
                                 Err(TryRecvError::Closed) => return,
                             }
                         }
+                        let sequence = preview_frame_layout(&frame).map_or(0, |(_, sequence, _)| sequence);
+                        if sequence <= last_sent_sequence { continue; }
                         if send_frame(
                             &mut socket,
                             &frame,
@@ -532,6 +870,8 @@ async fn frame_socket(
                             return;
                         }
                         client_ready = !use_delta;
+                        last_sent_sequence = sequence;
+                        last_sent_at = tokio::time::Instant::now();
                     }
                     Err(RecvError::Lagged(skipped)) => {
                         warn!("frame websocket lagged by {skipped}; resynchronizing to latest frame");
@@ -545,6 +885,8 @@ async fn frame_socket(
                             }
                         }
                         if let Some(frame) = latest {
+                            let sequence = preview_frame_layout(&frame).map_or(0, |(_, sequence, _)| sequence);
+                            if sequence <= last_sent_sequence { continue; }
                             if send_frame(
                                 &mut socket,
                                 &frame,
@@ -558,6 +900,8 @@ async fn frame_socket(
                                 return;
                             }
                             client_ready = !use_delta;
+                            last_sent_sequence = sequence;
+                            last_sent_at = tokio::time::Instant::now();
                         }
                     }
                     Err(RecvError::Closed) => return,
@@ -568,7 +912,21 @@ async fn frame_socket(
 }
 
 async fn control_socket(mut socket: WebSocket, session: crate::session::SessionHandle) {
-    while let Some(message) = socket.next().await {
+    let mut terminal = session.terminal_tx.subscribe();
+    if *terminal.borrow() {
+        return;
+    }
+    loop {
+        let message = tokio::select! {
+            _ = terminal.changed() => {
+                let _ = send_socket(&mut socket, Message::Close(None)).await;
+                return;
+            }
+            message = socket.recv() => message,
+        };
+        let Some(message) = message else {
+            return;
+        };
         let Ok(message) = message else {
             return;
         };
@@ -578,17 +936,25 @@ async fn control_socket(mut socket: WebSocket, session: crate::session::SessionH
                 Ok(command) => {
                     if let Err(error) = session.send_command(SessionCommand::from(command)) {
                         error!("control websocket command failed: {error}");
-                        let body =
-                            serde_json::json!({ "error": error.to_string() }).to_string();
-                        let _ = socket.send(Message::Text(body.into())).await;
-                        return;
+                        let body = serde_json::json!({ "error": error.to_string() }).to_string();
+                        if send_socket(&mut socket, Message::Text(body.into()))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
                     }
                 }
                 Err(error) => {
                     let body =
                         serde_json::json!({ "error": format!("invalid control command: {error}") })
                             .to_string();
-                    let _ = socket.send(Message::Text(body.into())).await;
+                    if send_socket(&mut socket, Message::Text(body.into()))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
                 }
             },
             Message::Close(_) => return,
@@ -602,6 +968,8 @@ enum AppError {
     BadRequest(String),
     NotFound(String),
     Internal(anyhow::Error),
+    Capacity(String),
+    PayloadTooLarge(String),
 }
 
 impl From<anyhow::Error> for AppError {
@@ -615,6 +983,8 @@ impl From<SessionError> for AppError {
         match value {
             SessionError::NotFound(id) => Self::NotFound(format!("unknown session `{id}`")),
             SessionError::Failed(error) => Self::Internal(error),
+            SessionError::Invalid(message) => Self::BadRequest(message),
+            SessionError::Capacity(message) => Self::Capacity(message),
         }
     }
 }
@@ -624,6 +994,8 @@ impl IntoResponse for AppError {
         let (status, message) = match self {
             Self::BadRequest(message) => (StatusCode::BAD_REQUEST, message),
             Self::NotFound(message) => (StatusCode::NOT_FOUND, message),
+            Self::Capacity(message) => (StatusCode::TOO_MANY_REQUESTS, message),
+            Self::PayloadTooLarge(message) => (StatusCode::PAYLOAD_TOO_LARGE, message),
             Self::Internal(error) => {
                 error!("{error:#}");
                 (StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
@@ -640,9 +1012,10 @@ mod preview_delta_tests {
     fn preview_frame(sim_time: f64, count: usize, step: i32) -> bytes::Bytes {
         let mut frame = vec![0_u8; PREVIEW_PACKET_PREFIX_BYTES + count * PREVIEW_PARTICLE_BYTES];
         frame[0..4].copy_from_slice(b"GPKT");
-        frame[4..8].copy_from_slice(&2_u32.to_le_bytes());
+        frame[4..8].copy_from_slice(&PREVIEW_PACKET_VERSION.to_le_bytes());
         frame[16..20].copy_from_slice(&(count as u32).to_le_bytes());
         frame[24..32].copy_from_slice(&sim_time.to_le_bytes());
+        frame[80..88].copy_from_slice(&((step + 1) as u64).to_le_bytes());
 
         for particle in 0..count {
             let offset = PREVIEW_PACKET_PREFIX_BYTES + particle * PREVIEW_PARTICLE_BYTES;
@@ -775,5 +1148,345 @@ mod preview_delta_tests {
             ))[..4],
             b"GPKT"
         );
+    }
+
+    #[test]
+    fn same_time_delta_uses_sequence_and_sampling_changes_force_keyframes() {
+        let first = preview_frame(1.0, 64, 0);
+        let second = preview_frame(1.0, 64, 1);
+        let mut encoder = PreviewDeltaEncoder::default();
+        encoder.encode(&first);
+        let delta = encoder.encode(&second);
+        assert_eq!(&delta[..4], b"GPDL");
+        assert_eq!(u64::from_le_bytes(delta[16..24].try_into().unwrap()), 1);
+        assert_eq!(decode_delta(&first, &delta), second.as_ref());
+        let mut changed_sampling = second.to_vec();
+        changed_sampling[88..92].copy_from_slice(&1_u32.to_le_bytes());
+        assert_eq!(
+            &encoder.encode(&bytes::Bytes::from(changed_sampling))[..4],
+            b"GPKT"
+        );
+    }
+}
+
+#[cfg(test)]
+mod api_tests {
+    use super::*;
+    use axum::{body::Body, http::Request};
+    use futures_util::{SinkExt, StreamExt};
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn exported_checkpoint_can_be_stream_imported_without_starting_a_session() {
+        let root = std::env::temp_dir().join(format!("galaxy-backup-http-{}", Uuid::new_v4()));
+        let source = crate::session::test_registry(root.join("source"));
+        let created = source.create(crate::session::test_params()).unwrap();
+        source
+            .command_wait(created.id, SessionCommand::Step(1))
+            .await
+            .unwrap();
+        let saved = source
+            .command_wait(created.id, SessionCommand::Snapshot)
+            .await
+            .unwrap();
+        let original_id = saved.latest_checkpoint_id.unwrap();
+        source.stop(created.id).await.unwrap();
+        let source_app = router(Arc::new(AppState {
+            sessions: source,
+            ..AppState::new()
+        }));
+        let export = source_app
+            .oneshot(
+                Request::get(format!("/api/checkpoints/{original_id}/export"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(export.status(), StatusCode::OK);
+        assert!(
+            export.headers()[header::CONTENT_DISPOSITION]
+                .to_str()
+                .unwrap()
+                .ends_with(".galaxy\"")
+        );
+        let backup = axum::body::to_bytes(export.into_body(), 2 * 1024 * 1024)
+            .await
+            .unwrap();
+        let target = crate::session::test_registry(root.join("target"));
+        let target_app = router(Arc::new(AppState {
+            sessions: target.clone(),
+            ..AppState::new()
+        }));
+        let chunks: Vec<_> = backup
+            .chunks(127)
+            .map(|chunk| Ok::<_, std::io::Error>(bytes::Bytes::copy_from_slice(chunk)))
+            .collect();
+        let imported = target_app
+            .clone()
+            .oneshot(
+                Request::post("/api/checkpoints/import")
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .body(Body::from_stream(futures_util::stream::iter(chunks)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(imported.status(), StatusCode::OK);
+        let metadata: sim_core::snapshot::CheckpointMetadata = serde_json::from_slice(
+            &axum::body::to_bytes(imported.into_body(), 2 * 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_ne!(metadata.id, original_id.to_string());
+        assert_eq!(
+            metadata.source_checkpoint_id.as_deref(),
+            Some(original_id.to_string().as_str())
+        );
+        assert!(target.list().is_empty());
+        assert_eq!(target.checkpoints().unwrap().len(), 1);
+        let malformed = target_app
+            .clone()
+            .oneshot(
+                Request::post("/api/checkpoints/import")
+                    .body(Body::from("invalid backup"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+        let oversized = target_app
+            .oneshot(
+                Request::post("/api/checkpoints/import")
+                    .header(header::CONTENT_LENGTH, u64::MAX.to_string())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(
+            std::fs::read_dir(root.join("target"))
+                .unwrap()
+                .all(|entry| !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".upload-"))
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn token_gate_and_origin_policy_protect_http_and_websocket_routes() {
+        let mut state = AppState::new();
+        state.access_token = Some("test-access-token".into());
+        let app = router(Arc::new(state));
+        let unauthenticated = app
+            .clone()
+            .oneshot(Request::get("/api/sessions").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+        let health = app
+            .clone()
+            .oneshot(Request::get("/api/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+        let login = app
+            .clone()
+            .oneshot(
+                Request::post("/api/auth")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"token":"test-access-token"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(login.status(), StatusCode::NO_CONTENT);
+        let cookie = login.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap();
+        let authenticated = app
+            .clone()
+            .oneshot(
+                Request::get("/api/sessions")
+                    .header(header::COOKIE, cookie)
+                    .header(header::HOST, "spark.local:8080")
+                    .header(header::ORIGIN, "http://spark.local:8080")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authenticated.status(), StatusCode::OK);
+        for uri in [
+            "/api/sessions",
+            "/ws/frames/00000000-0000-0000-0000-000000000000",
+        ] {
+            let foreign = app
+                .clone()
+                .oneshot(
+                    Request::get(uri)
+                        .header(header::COOKIE, cookie)
+                        .header(header::HOST, "spark.local:8080")
+                        .header(header::ORIGIN, "http://foreign.example")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(foreign.status(), StatusCode::FORBIDDEN);
+        }
+    }
+
+    #[tokio::test]
+    async fn side_by_side_studio_authentication_uses_its_own_cookie_name() {
+        let state = AppState {
+            access_token: Some("test-token".into()),
+            session_cookie: "studio-secret".into(),
+            session_cookie_name: "field_session".into(),
+            ..AppState::new()
+        };
+        let app = router(Arc::new(state));
+        for (cookie, expected) in [
+            ("galaxy_session=studio-secret", StatusCode::UNAUTHORIZED),
+            (
+                "galaxy_session=unrelated; field_session=studio-secret",
+                StatusCode::OK,
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get("/api/lab/catalog")
+                        .header(header::COOKIE, cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+        }
+        let response = app
+            .oneshot(
+                Request::post("/api/auth")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"token":"test-token"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert!(
+            response.headers()[header::SET_COOKIE]
+                .to_str()
+                .unwrap()
+                .starts_with("field_session=")
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_configuration_is_a_client_error_and_utf8_logs_do_not_panic() {
+        let app = router(Arc::new(AppState::new()));
+        let mut params = crate::session::test_params();
+        params.config.preview.target_fps = u32::MAX;
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/api/session")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "config": params.config }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let response = app
+            .oneshot(
+                Request::post("/api/client-log")
+                    .body(Body::from("a".repeat(1999) + "é"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn paused_resync_sends_cached_keyframe_and_stop_closes_both_sockets() {
+        let sessions = crate::session::test_registry(std::env::temp_dir());
+        let created = sessions.create(crate::session::test_params()).unwrap();
+        sessions
+            .command_wait(created.id, SessionCommand::Pause)
+            .await
+            .unwrap();
+        let state = AppState {
+            sessions: sessions.clone(),
+            ..AppState::new()
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router(Arc::new(state)))
+                .await
+                .unwrap();
+        });
+        let (mut frames, _) = tokio_tungstenite::connect_async(format!(
+            "ws://{address}/ws/frames/{}?delta=1",
+            created.id
+        ))
+        .await
+        .unwrap();
+        let (mut controls, _) =
+            tokio_tungstenite::connect_async(format!("ws://{address}/ws/control/{}", created.id))
+                .await
+                .unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(2), frames.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let first = first.into_data();
+        assert_eq!(&first[..4], b"GPKT");
+        frames
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                "resync".into(),
+            ))
+            .await
+            .unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(2), frames.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_data();
+        assert_eq!(
+            first, second,
+            "paused resync must work without a new simulation frame"
+        );
+        sessions.stop(created.id).await.unwrap();
+        let frame_close = tokio::time::timeout(Duration::from_secs(2), frames.next())
+            .await
+            .unwrap();
+        let control_close = tokio::time::timeout(Duration::from_secs(2), controls.next())
+            .await
+            .unwrap();
+        assert!(matches!(
+            frame_close,
+            Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) | None
+        ));
+        assert!(matches!(
+            control_close,
+            Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) | None
+        ));
+        server.abort();
     }
 }

@@ -4,6 +4,8 @@ members = [
     "crates/sim-cuda",
     "crates/sim-server",
     "crates/sim-viewer",
+    "crates/sim-lab-core",
+    "crates/sim-lab",
 ]
 default-members = [
     "crates/sim-core",

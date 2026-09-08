@@ -14,6 +14,8 @@ serde.workspace = true
 serde_json.workspace = true
 sim-core = { path = "../sim-core" }
 sim-cuda = { path = "../sim-cuda" }
+sim-lab = { path = "../sim-lab" }
+sim-lab-core = { path = "../sim-lab-core" }
 thiserror.workspace = true
 tokio.workspace = true
 tower-http.workspace = true
@@ -23,3 +25,4 @@ uuid.workspace = true
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
+tokio-tungstenite = "0.28"

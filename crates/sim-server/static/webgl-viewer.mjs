@@ -1,25 +1,22 @@
 // WebGL2 point-sprite renderer with an allocation-free steady state.
 //
 // - The preview WebSocket lives in a worker; frames arrive as transferable
-//   buffers from a fixed pool that ping-pongs between threads, so the ~4 MB
-//   per-message receive garbage is confined to the worker and the main thread
+//   buffers from a fixed pool that ping-pongs between threads, so the large
+//   per-message receive allocations are confined to the worker and the main thread
 //   never triggers large GCs.
-// - Frames are u16-quantized (packet v2); dequantization happens in the
+// - Frames are u16-quantized (packet v3); dequantization happens in the
 //   vertex shader against per-frame range uniforms.
-// - Playback runs on a jitter-buffered sim-time clock over a 12-frame GPU
+// - Playback runs on a jitter-buffered sim-time clock over a six-frame GPU
 //   ring, interpolating between whichever pair brackets the clock; the lag
 //   deepens automatically if delivery ever underruns.
+// - A single nonblocking completion fence bounds GPU work. Incoming bursts
+//   replace one owned CPU frame, uploaded only after the prior draw finishes.
 // - The render loop reuses preallocated matrices, vectors, and scratch
 //   objects; per-frame allocations are limited to two ~100-byte typed-array
 //   views over each arriving transfer (unavoidable across a transfer).
 
-const META_BYTES = 72;
-const HEADER_BYTES = 80;
-const QUANT_BLOCK_BYTES = 56;
-const PARTICLE_STRIDE = 16;
-const PACKET_MAGIC = 0x54_4b_50_47; // "GPKT" little-endian
-const PACKET_VERSION = 2;
-const RING_SIZE = 12;
+import { PARTICLE_STRIDE, RING_SIZE, createFrameStream, bindViewerInteractions, bindFieldControls } from './viewer-shared.mjs';
+import { createGpuQueue, recordGpuWork } from './lab/gpu-queue.mjs';
 
 const VERTEX_SHADER = `#version 300 es
 precision highp float;
@@ -27,6 +24,8 @@ precision highp int;
 
 uniform mat4 u_viewProj;
 uniform vec3 u_forward;
+uniform uint u_components;
+uniform float u_colorMode;
 uniform float u_alpha;
 uniform float u_pointScale;
 uniform float u_sizeBoost;
@@ -57,8 +56,9 @@ out float v_marker;
 
 void main() {
   v_marker = 0.0;
+  if (a_component == 4u) v_marker = -1.0;
   // Dark matter is never drawn.
-  if (a_component == 0u) {
+  if (a_component == 0u || (u_components & (1u << a_component)) == 0u) {
     gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
     gl_PointSize = 0.0;
     return;
@@ -147,6 +147,10 @@ void main() {
     base = mix(base, vec3(1.0, 0.97, 0.93), 0.22);
   }
   vec3 color = base * (0.82 + 0.36 * h2);
+  if (u_colorMode > 0.5) {
+    float radial = clamp(dot(velocity, u_forward) / 350.0, -1.0, 1.0);
+    color = mix(vec3(0.20, 0.48, 1.0), vec3(1.0, 0.30, 0.12), radial * 0.5 + 0.5);
+  }
 
   // Supernovae: clusters younger than ~40 Myr host core-collapse SNe; a few
   // percent flare at any moment (re-rolled every ~0.8 Myr) and render as
@@ -206,7 +210,7 @@ void main() {
     fragColor = vec4(v_color * (ring + core), 1.0);
     return;
   }
-  if (u_style > 0.5) {
+  if (u_style > 0.5 && v_marker >= 0.0) {
     // Crisp dot: solid disc with a barely softened rim.
     fragColor = vec4(v_color * smoothstep(1.0, 0.7, r2), 1.0);
     return;
@@ -457,7 +461,7 @@ export function boot(canvasId, sessionId) {
 
   let gl;
   try {
-    gl = canvas.getContext("webgl2", { antialias: false, alpha: false, depth: false });
+    gl = canvas.getContext("webgl2", { antialias: false, alpha: false, depth: false, preserveDrawingBuffer: true });
     if (!gl) {
       throw new Error("webgl2 unavailable");
     }
@@ -492,6 +496,8 @@ function createViewer(gl, canvas, restoreCanvas, sessionId) {
   const uniforms = {
     viewProj: gl.getUniformLocation(pointProgram, "u_viewProj"),
     forward: gl.getUniformLocation(pointProgram, "u_forward"),
+    components: gl.getUniformLocation(pointProgram, 'u_components'),
+    colorMode: gl.getUniformLocation(pointProgram, 'u_colorMode'),
     alpha: gl.getUniformLocation(pointProgram, "u_alpha"),
     pointScale: gl.getUniformLocation(pointProgram, "u_pointScale"),
     sizeBoost: gl.getUniformLocation(pointProgram, "u_sizeBoost"),
@@ -674,6 +680,7 @@ function createViewer(gl, canvas, restoreCanvas, sessionId) {
     sawFirstFrame: false,
     rafHandle: null,
     disposed: false,
+    failed: false,
     // Playback clock in sim-time units.
     playbackSimTime: null,
     lastArrivalWallMs: 0,
@@ -694,6 +701,20 @@ function createViewer(gl, canvas, restoreCanvas, sessionId) {
     frameCostEmaMs: 0,
     qualityCooldown: 0,
   };
+  const gpuQueue = createGpuQueue(gl, { onComplete(milliseconds) {
+    const previousScale = state.renderScale;
+    recordGpuWork(state, milliseconds);
+    if (previousScale !== state.renderScale) state.dirty = true;
+  } });
+  let frameCapture = null;
+  // Worker frame buffers are transferred back immediately after onFrame.
+  // Keep one owned, reusable CPU copy, never a borrowed transferred view.
+  // A burst replaces this pending frame instead of enqueuing GPU uploads.
+  let pendingBytes = new Uint8Array(0);
+  const pendingRanges = new DataView(new ArrayBuffer(56));
+  let pendingFrame = null;
+  let receivedSequence = -1n;
+  let receivedGeneration;
 
   // Style precedence: explicit ?style= URL parameter, then the persisted UI
   // setting, then soft glow. The UI toggle dispatches galaxy-render-style,
@@ -729,6 +750,7 @@ function createViewer(gl, canvas, restoreCanvas, sessionId) {
       state.renderScale = 0.75;
       state.renderScaleLocked = false;
     }
+    invalidate();
   }
   window.addEventListener("galaxy-render-style", onStyleChange);
 
@@ -865,9 +887,12 @@ function createViewer(gl, canvas, restoreCanvas, sessionId) {
   }
 
   function refreshCanvasMetrics() {
+    frameCapture?.cancel();
     const rect = canvas.getBoundingClientRect();
     state.cssWidth = rect.width;
     state.cssHeight = rect.height;
+    state.dirty = true;
+    scheduleRender();
   }
   const resizeObserver =
     typeof ResizeObserver === "function" ? new ResizeObserver(refreshCanvasMetrics) : null;
@@ -895,12 +920,37 @@ function createViewer(gl, canvas, restoreCanvas, sessionId) {
     window.dispatchEvent(new Event(name));
   }
 
-  // --- frame ingestion (shared by the worker and inline socket paths) ---
+  // --- CPU-only frame ingestion (worker and inline socket paths) ---
 
-  function storeFrame(simTime, count, rangeView, rangeOffset, particleBytes) {
-    if (simTime <= state.simTimeMyr + 1e-9) {
-      return;
+  function queueFrame(simTime, count, rangeView, rangeOffset, particleBytes, sequence, generation) {
+    if (state.disposed || state.failed || sequence <= receivedSequence) return;
+    if (generation !== receivedGeneration) frameCapture.cancel();
+    receivedSequence = sequence;
+    receivedGeneration = generation;
+    if (pendingBytes.byteLength !== particleBytes.byteLength) pendingBytes = new Uint8Array(particleBytes.byteLength);
+    pendingBytes.set(particleBytes);
+    for (let i = 0; i < 14; i++) pendingRanges.setFloat32(i * 4, rangeView.getFloat32(rangeOffset + i * 4, true), true);
+    pendingFrame = { simTime, count, sequence, generation, wallMs: performance.now() };
+    state.dirty = true;
+    scheduleRender();
+  }
+
+  function uploadPendingFrame() {
+    if (!pendingFrame) return false;
+    const { simTime, count, sequence, generation, wallMs } = pendingFrame;
+    const rangeView = pendingRanges, rangeOffset = 0, particleBytes = pendingBytes;
+    pendingFrame = null;
+    if (generation !== state.samplingGeneration || simTime <= state.simTimeMyr) {
+      ringFrames = 0;
+      state.playbackSimTime = null;
+      if (generation !== state.samplingGeneration) for (const slot of ring) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, slot.buffer);
+        gl.bufferData(gl.ARRAY_BUFFER, 0, gl.DYNAMIC_DRAW);
+        slot.capacityBytes = 0;
+      }
     }
+    state.frameSequence = sequence;
+    state.samplingGeneration = generation;
     ringHead = (ringHead + 1) % RING_SIZE;
     const slot = ring[ringHead];
     for (let i = 0; i < 3; i += 1) {
@@ -915,7 +965,7 @@ function createViewer(gl, canvas, restoreCanvas, sessionId) {
     // Stores are preallocated once and refreshed with bufferSubData so the
     // driver never reallocates in the hot path.
     gl.bindBuffer(gl.ARRAY_BUFFER, slot.buffer);
-    if (slot.capacityBytes < particleBytes.byteLength) {
+    if (slot.capacityBytes !== particleBytes.byteLength) {
       gl.bufferData(gl.ARRAY_BUFFER, particleBytes.byteLength, gl.DYNAMIC_DRAW);
       slot.capacityBytes = particleBytes.byteLength;
     }
@@ -923,7 +973,7 @@ function createViewer(gl, canvas, restoreCanvas, sessionId) {
     gl.bindBuffer(gl.ARRAY_BUFFER, null);
     slot.count = count;
     slot.simTime = simTime;
-    slot.wallMs = performance.now();
+    slot.wallMs = wallMs;
     ringFrames = Math.min(ringFrames + 1, RING_SIZE);
 
     // A long silence (pause, reconnect) is a stream discontinuity: frames on
@@ -940,102 +990,17 @@ function createViewer(gl, canvas, restoreCanvas, sessionId) {
     captureFramingSample(slot, particleBytes);
     updateSceneBoundsFromSlot(slot);
     state.simTimeMyr = simTime;
-
-    if (!state.sawFirstFrame) {
-      state.sawFirstFrame = true;
-      dispatchEvent("galaxy-viewer-frame");
-    }
+    state.dirty = true;
+    window.dispatchEvent(new CustomEvent('galaxy-render-stats', { detail: { sessionId, count, simTime, renderer: 'webgl' } }));
+    return true;
   }
 
-  const scheme = window.location.protocol === "https:" ? "wss" : "ws";
-  const frameUrl = `${scheme}://${window.location.host}/ws/frames/${sessionId}`;
-
-  let worker = null;
-  let inlineSocket = null;
-
-  function connectInline() {
-    inlineSocket = new WebSocket(frameUrl);
-    inlineSocket.binaryType = "arraybuffer";
-    inlineSocket.onmessage = (event) => {
-      if (state.disposed || !(event.data instanceof ArrayBuffer)) {
-        return;
-      }
-      const data = event.data;
-      if (data.byteLength < HEADER_BYTES + QUANT_BLOCK_BYTES) {
-        dispatchEvent("galaxy-viewer-error");
-        return;
-      }
-      const view = new DataView(data);
-      if (
-        view.getUint32(0, true) !== PACKET_MAGIC ||
-        view.getUint32(4, true) !== PACKET_VERSION
-      ) {
-        dispatchEvent("galaxy-viewer-error");
-        return;
-      }
-      const count = view.getUint32(16, true);
-      if (data.byteLength !== HEADER_BYTES + QUANT_BLOCK_BYTES + count * PARTICLE_STRIDE) {
-        dispatchEvent("galaxy-viewer-error");
-        return;
-      }
-      storeFrame(
-        view.getFloat64(24, true),
-        count,
-        view,
-        HEADER_BYTES,
-        new Uint8Array(data, HEADER_BYTES + QUANT_BLOCK_BYTES, count * PARTICLE_STRIDE)
-      );
-    };
-    inlineSocket.onclose = () => {
-      if (!state.disposed) {
-        dispatchEvent("galaxy-viewer-error");
-      }
-    };
-    inlineSocket.onerror = () => {
-      if (!state.disposed) {
-        dispatchEvent("galaxy-viewer-error");
-      }
-    };
-  }
-
-  try {
-    worker = new Worker("/webgl-stream-worker.js?v=20260724-35");
-    worker.onmessage = (event) => {
-      if (state.disposed) {
-        return;
-      }
-      const message = event.data;
-      if (message instanceof ArrayBuffer) {
-        // Pooled frame: [f64 simTime][u32 count][u32 dropped][56B quant][records].
-        const view = new DataView(message);
-        const simTime = view.getFloat64(0, true);
-        const count = view.getUint32(8, true);
-        storeFrame(
-          simTime,
-          count,
-          view,
-          16,
-          new Uint8Array(message, META_BYTES, count * PARTICLE_STRIDE)
-        );
-        // Send the buffer home for reuse.
-        worker.postMessage(message, [message]);
-        return;
-      }
-      if (message && (message.kind === "error" || message.kind === "closed")) {
-        dispatchEvent("galaxy-viewer-error");
-      }
-    };
-    worker.onerror = () => {
-      if (!state.disposed) {
-        dispatchEvent("galaxy-viewer-error");
-      }
-    };
-    worker.postMessage({ kind: "connect", url: `${frameUrl}?delta=1` });
-  } catch (error) {
-    console.warn("frame stream worker unavailable; using inline socket", error);
-    worker = null;
-    connectInline();
-  }
+  const stream = createFrameStream({
+    sessionId, onFrame: queueFrame,
+    onStatus(status) {
+      window.dispatchEvent(new CustomEvent('galaxy-stream-status', { detail: { sessionId, status } }));
+    },
+  });
 
   // --- playback ---
 
@@ -1049,6 +1014,12 @@ function createViewer(gl, canvas, restoreCanvas, sessionId) {
     state.lastRafMs = nowMs;
 
     const latest = ring[ringHead];
+    if (nowMs - state.lastArrivalWallMs > 1500) {
+      state.playbackSimTime = latest.simTime;
+      pairScratch.previous = pairScratch.current = latest;
+      pairScratch.alpha = 1;
+      return pairScratch;
+    }
     const oldest = ring[(ringHead - (ringFrames - 1) + RING_SIZE * 2) % RING_SIZE];
     // Playback floor: keep two slots of headroom above the oldest entry so an
     // arriving frame never overwrites an actively-bound interpolation
@@ -1162,145 +1133,176 @@ function createViewer(gl, canvas, restoreCanvas, sessionId) {
     gl.disableVertexAttribArray(1);
   }
 
-  // Frame-budget feedback: when rAF intervals persistently exceed 60 fps the
-  // glow pass drops internal resolution (fill-rate is the dominant cost of
-  // the soft sprites); with ample headroom it recovers toward full quality.
-  function updateAutoQuality(nowMs) {
-    if (state.renderScaleLocked) {
-      return;
-    }
-    const frameCost = state.lastRafMs > 0 ? Math.min(100, nowMs - state.lastRafMs) : 16.7;
-    state.frameCostEmaMs = state.frameCostEmaMs > 0
-      ? state.frameCostEmaMs * 0.9 + frameCost * 0.1
-      : frameCost;
-    if (state.qualityCooldown > 0) {
-      state.qualityCooldown -= 1;
-      return;
-    }
-    if (state.frameCostEmaMs > 19 && state.renderScale > 0.35) {
-      state.renderScale = Math.max(0.35, state.renderScale * 0.85);
-      state.qualityCooldown = 30;
-    } else if (state.frameCostEmaMs < 12 && state.renderScale < 1.0) {
-      state.renderScale = Math.min(1.0, state.renderScale * 1.08);
-      state.qualityCooldown = 60;
-    }
+  function scheduleRender() {
+    if (!state.disposed && !state.failed && !document.hidden && state.rafHandle === null)
+      state.rafHandle = window.requestAnimationFrame(render);
   }
-
+  function invalidate() { frameCapture?.cancel(); state.dirty = true; scheduleRender(); }
+  function visibilityChanged() {
+    if (state.rafHandle !== null) window.cancelAnimationFrame(state.rafHandle);
+    state.rafHandle = null;
+    state.lastRafMs = 0;
+    state.refreshSamples = []; state.refreshSampleIndex = -1; state.displayIntervalMs = undefined;
+    gpuQueue.suspendTiming();
+    frameCapture.cancel();
+    if (!document.hidden) invalidate();
+  }
+  document.addEventListener('visibilitychange', visibilityChanged);
+  function failRenderer() {
+    if (state.failed || state.disposed) return;
+    state.failed = true;
+    if (state.rafHandle !== null) window.cancelAnimationFrame(state.rafHandle);
+    state.rafHandle = null;
+    pendingFrame = null;
+    pendingBytes = new Uint8Array(0);
+    gpuQueue.reset(gl.isContextLost());
+    frameCapture.cancel();
+    stream.dispose();
+    dispatchEvent('galaxy-viewer-error');
+  }
   function render(nowMs) {
-    if (state.disposed) {
+    state.rafHandle = null;
+    if (state.disposed || state.failed || document.hidden) {
       return;
     }
-    state.rafHandle = window.requestAnimationFrame(render);
-    updateAutoQuality(nowMs);
-    const pair = selectFramePair(nowMs);
-    if (!pair || pair.current.count === 0) {
-      return;
-    }
-    bindParticleAttributes(pair.previous.buffer, pair.current.buffer);
+    try {
+      // Poll before ANY upload, resize, target replacement or draw. The ring
+      // stores interpolation history; only this fence bounds outstanding work.
+      if (!gpuQueue.poll()) { scheduleRender(); return; }
+      if (frameCapture.flush() || frameCapture.encoding) return;
+      const startedAt = performance.now();
+      const uploaded = uploadPendingFrame();
+      const live = nowMs - state.lastArrivalWallMs <= 1500;
+      if (!live && !state.dirty && !camera.dragging && ringFrames > 0 && state.playbackSimTime === ring[ringHead].simTime) return;
+      if (live || camera.dragging) scheduleRender();
+      state.dirty = false;
+      const pair = selectFramePair(nowMs);
+      if (!pair || pair.current.count === 0) {
+        if (uploaded) { gpuQueue.submit(startedAt); scheduleRender(); }
+        return;
+      }
+      // A PNG pins a complete published field, not a still-interpolating
+      // older pair. Ordinary playback retains its unchanged jitter clock.
+      if (captureRequest) {
+        pair.previous = pair.current = ring[ringHead];
+        pair.alpha = 1;
+      }
+      bindParticleAttributes(pair.previous.buffer, pair.current.buffer);
 
-    resizeToDisplay();
-    const width = canvas.width;
-    const height = canvas.height;
+      resizeToDisplay();
+      const width = canvas.width;
+      const height = canvas.height;
 
-    updateBasis();
-    perspectiveInto(
-      projMatrix,
-      Math.PI / 4,
-      width / height,
-      0.1,
-      Math.max(10000, camera.sceneRadius * 200)
-    );
-    lookAtInto(viewMatrix, basis.eye, camera.focus, WORLD_UP);
-    multiplyInto(viewProjMatrix, projMatrix, viewMatrix);
+      updateBasis();
+      perspectiveInto(
+        projMatrix,
+        Math.PI / 4,
+        width / height,
+        0.1,
+        Math.max(10000, camera.sceneRadius * 200)
+      );
+      lookAtInto(viewMatrix, basis.eye, camera.focus, WORLD_UP);
+      multiplyInto(viewProjMatrix, projMatrix, viewMatrix);
 
-    const useHdr = ensureHdrTarget();
-    const passWidth = useHdr ? hdrWidth : width;
-    const passHeight = useHdr ? hdrHeight : height;
-    const focalLength = (Math.min(passWidth, passHeight) * 0.5) / Math.tan(Math.PI / 8);
+      const useHdr = ensureHdrTarget();
+      const passWidth = useHdr ? hdrWidth : width;
+      const passHeight = useHdr ? hdrHeight : height;
+      const focalLength = (Math.min(passWidth, passHeight) * 0.5) / Math.tan(Math.PI / 8);
 
-    gl.bindFramebuffer(gl.FRAMEBUFFER, useHdr ? hdrFramebuffer : null);
-    gl.viewport(0, 0, passWidth, passHeight);
-    gl.clearColor(useHdr ? 0 : 0.008, useHdr ? 0 : 0.031, useHdr ? 0 : 0.063, 1);
-    gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, useHdr ? hdrFramebuffer : null);
+      gl.viewport(0, 0, passWidth, passHeight);
+      gl.clearColor(useHdr ? 0 : 0.008, useHdr ? 0 : 0.031, useHdr ? 0 : 0.063, 1);
+      gl.clear(gl.COLOR_BUFFER_BIT);
 
-    gl.useProgram(pointProgram);
-    gl.uniformMatrix4fv(uniforms.viewProj, false, viewProjMatrix);
-    gl.uniform3fv(uniforms.forward, basis.forward);
-    gl.uniform1f(uniforms.alpha, pair.alpha);
-    gl.uniform1f(uniforms.pointScale, focalLength);
-    gl.uniform1f(uniforms.sizeBoost, Math.max(1, passWidth / Math.max(1, state.cssWidth)));
-    gl.uniform3fv(uniforms.posMin0, pair.previous.posMin);
-    gl.uniform3fv(uniforms.posScale0, pair.previous.posScale);
-    gl.uniform3fv(uniforms.velMin0, pair.previous.velMin);
-    gl.uniform3fv(uniforms.velScale0, pair.previous.velScale);
-    gl.uniform3fv(uniforms.posMin1, pair.current.posMin);
-    gl.uniform3fv(uniforms.posScale1, pair.current.posScale);
-    gl.uniform3fv(uniforms.velMin1, pair.current.velMin);
-    gl.uniform3fv(uniforms.velScale1, pair.current.velScale);
-    gl.uniform2fv(uniforms.massLog, pair.current.massLog);
-    gl.uniform1f(
-      uniforms.spanMyr,
-      Math.max(0, pair.current.simTime - pair.previous.simTime)
-    );
-    // The interpolated playback clock, not the frame stamp: flare light
-    // curves animate continuously instead of stepping once per frame.
-    gl.uniform1f(uniforms.simTimeMyr, state.playbackSimTime ?? pair.current.simTime);
-    gl.uniform1f(uniforms.style, dotStyle ? 1.0 : 0.0);
-    gl.enable(gl.BLEND);
-    gl.blendFunc(gl.ONE, gl.ONE);
-    gl.bindVertexArray(vao);
-    gl.drawArrays(gl.POINTS, 0, pair.current.count);
-    gl.bindVertexArray(null);
+      gl.useProgram(pointProgram);
+      gl.uniformMatrix4fv(uniforms.viewProj, false, viewProjMatrix);
+      gl.uniform3fv(uniforms.forward, basis.forward);
+      gl.uniform1ui(uniforms.components, fields.state.mask);
+      gl.uniform1f(uniforms.colorMode, fields.state.colorMode);
+      gl.uniform1f(uniforms.alpha, pair.alpha);
+      gl.uniform1f(uniforms.pointScale, focalLength);
+      gl.uniform1f(uniforms.sizeBoost, Math.max(1, passWidth / Math.max(1, state.cssWidth)));
+      gl.uniform3fv(uniforms.posMin0, pair.previous.posMin);
+      gl.uniform3fv(uniforms.posScale0, pair.previous.posScale);
+      gl.uniform3fv(uniforms.velMin0, pair.previous.velMin);
+      gl.uniform3fv(uniforms.velScale0, pair.previous.velScale);
+      gl.uniform3fv(uniforms.posMin1, pair.current.posMin);
+      gl.uniform3fv(uniforms.posScale1, pair.current.posScale);
+      gl.uniform3fv(uniforms.velMin1, pair.current.velMin);
+      gl.uniform3fv(uniforms.velScale1, pair.current.velScale);
+      gl.uniform2fv(uniforms.massLog, pair.current.massLog);
+      gl.uniform1f(
+        uniforms.spanMyr,
+        Math.max(0, pair.current.simTime - pair.previous.simTime)
+      );
+      // The interpolated playback clock, not the frame stamp: flare light
+      // curves animate continuously instead of stepping once per frame.
+      gl.uniform1f(uniforms.simTimeMyr, captureRequest ? pair.current.simTime : (state.playbackSimTime ?? pair.current.simTime));
+      gl.uniform1f(uniforms.style, dotStyle ? 1.0 : 0.0);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ONE, gl.ONE);
+      gl.bindVertexArray(vao);
+      gl.drawArrays(gl.POINTS, 0, pair.current.count);
+      gl.bindVertexArray(null);
 
-    if (useHdr) {
-      gl.disable(gl.BLEND);
+      if (useHdr) {
+        gl.disable(gl.BLEND);
 
-      // Screen brightness scales linearly with the drawn sample count, so
-      // exposure normalizes by it: stable under camera motion, calibrated
-      // across preview budgets (the slider), tunable via ?exposure=.
-      const exposure =
-        exposureBoost * Math.min(5, Math.max(0.12, 460000 / Math.max(1, pair.current.count)));
+        // Screen brightness scales linearly with the drawn sample count, so
+        // exposure normalizes by it: stable under camera motion, calibrated
+        // across preview budgets (the slider), tunable via ?exposure=.
+        const exposure =
+          exposureBoost * Math.min(5, Math.max(0.12, 460000 / Math.max(1, pair.current.count)));
 
-      // Bloom: bright-pass downsample to quarter res, then a separable blur.
-      gl.bindFramebuffer(gl.FRAMEBUFFER, bloomFboA);
-      gl.viewport(0, 0, bloomWidth, bloomHeight);
-      gl.useProgram(bloomDownProgram);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, hdrTexture);
-      gl.uniform1i(bloomDownUniforms.hdr, 0);
-      gl.uniform1f(bloomDownUniforms.exposure, exposure);
-      gl.uniform2f(bloomDownUniforms.texel, 1 / hdrWidth, 1 / hdrHeight);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
+        // Bloom: bright-pass downsample to quarter res, then a separable blur.
+        gl.bindFramebuffer(gl.FRAMEBUFFER, bloomFboA);
+        gl.viewport(0, 0, bloomWidth, bloomHeight);
+        gl.useProgram(bloomDownProgram);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, hdrTexture);
+        gl.uniform1i(bloomDownUniforms.hdr, 0);
+        gl.uniform1f(bloomDownUniforms.exposure, exposure);
+        gl.uniform2f(bloomDownUniforms.texel, 1 / hdrWidth, 1 / hdrHeight);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
 
-      gl.useProgram(bloomBlurProgram);
-      gl.uniform1i(bloomBlurUniforms.source, 0);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, bloomFboB);
-      gl.bindTexture(gl.TEXTURE_2D, bloomTexA);
-      gl.uniform2f(bloomBlurUniforms.direction, 1 / bloomWidth, 0);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, bloomFboA);
-      gl.bindTexture(gl.TEXTURE_2D, bloomTexB);
-      gl.uniform2f(bloomBlurUniforms.direction, 0, 1 / bloomHeight);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
+        gl.useProgram(bloomBlurProgram);
+        gl.uniform1i(bloomBlurUniforms.source, 0);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, bloomFboB);
+        gl.bindTexture(gl.TEXTURE_2D, bloomTexA);
+        gl.uniform2f(bloomBlurUniforms.direction, 1 / bloomWidth, 0);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, bloomFboA);
+        gl.bindTexture(gl.TEXTURE_2D, bloomTexB);
+        gl.uniform2f(bloomBlurUniforms.direction, 0, 1 / bloomHeight);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
 
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      gl.viewport(0, 0, width, height);
-      gl.useProgram(tonemapProgram);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, hdrTexture);
-      gl.activeTexture(gl.TEXTURE1);
-      gl.bindTexture(gl.TEXTURE_2D, bloomTexA);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.uniform1i(tonemapUniforms.hdr, 0);
-      gl.uniform1i(tonemapUniforms.bloom, 1);
-      // Dots carry less raw HDR energy per pixel, so give them a slightly
-      // stronger halo to read as stars rather than pixels.
-      gl.uniform1f(tonemapUniforms.bloomStrength, dotStyle ? 1.1 : 0.85);
-      gl.uniform1f(tonemapUniforms.exposure, exposure);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
-    }
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.viewport(0, 0, width, height);
+        gl.useProgram(tonemapProgram);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, hdrTexture);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, bloomTexA);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.uniform1i(tonemapUniforms.hdr, 0);
+        gl.uniform1i(tonemapUniforms.bloom, 1);
+        // Dots carry less raw HDR energy per pixel, so give them a slightly
+        // stronger halo to read as stars rather than pixels.
+        gl.uniform1f(tonemapUniforms.bloomStrength, dotStyle ? 1.1 : 0.85);
+        gl.uniform1f(tonemapUniforms.exposure, exposure);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+      }
 
-    drawAxes();
+      drawAxes();
+      gpuQueue.submit(startedAt);
+      frameCapture.afterDraw();
+      scheduleRender();
+      if (!state.sawFirstFrame) {
+        if (gl.getError() !== gl.NO_ERROR) { failRenderer(); return; }
+        state.sawFirstFrame = true;
+        dispatchEvent('galaxy-viewer-frame');
+      }
+    } catch { failRenderer(); }
   }
 
   // --- controls (mirrors the other renderers) ---
@@ -1348,7 +1350,7 @@ function createViewer(gl, canvas, restoreCanvas, sessionId) {
     wheel: (event) => {
       event.preventDefault();
       camera.autoFrame = false;
-      const factor = event.deltaY < 0 ? 0.78 : 1 / 0.78;
+      const factor = Math.exp(clamp(event.deltaY, -300, 300) / 600);
       const previousScale = camera.distanceScale;
       camera.distanceScale = clamp(camera.distanceScale * factor, 0.003, 20);
 
@@ -1391,38 +1393,68 @@ function createViewer(gl, canvas, restoreCanvas, sessionId) {
       }
     },
   };
-  for (const [name, handler] of Object.entries(handlers)) {
-    canvas.addEventListener(name, handler);
-  }
+  const unbindInteractions = bindViewerInteractions(canvas, handlers, invalidate, (view) => {
+    if (view === 'reset') handlers.dblclick();
+    else {
+      camera.yaw = view === 'edge' ? Math.PI / 2 : 0.4;
+      camera.pitch = view === 'top' ? 1.45 : view === 'edge' ? 0.02 : 0.9;
+    }
+  });
+  // Captures pin a requested sequence, then encode only after that render's
+  // fence completes. Keep one request; a new request cancels its predecessor.
+  let captureRequest = null;
+  const onCapture = event => {
+    if (typeof event.detail?.done !== 'function') return;
+    frameCapture.cancel();
+    if (state.disposed || state.failed || document.hidden) { event.detail.done(null); return; }
+    captureRequest = { done: event.detail.done, sequence: receivedSequence, ready: false, encoding: false };
+    state.dirty = true;
+    scheduleRender();
+  };
+  frameCapture = {
+    get encoding() { return captureRequest?.encoding ?? false; },
+    cancel() { const request = captureRequest; captureRequest = null; request?.done(null); },
+    afterDraw() { if (captureRequest && state.frameSequence >= captureRequest.sequence) captureRequest.ready = true; },
+    flush() {
+      const request = captureRequest;
+      if (!request?.ready || request.encoding) return false;
+      request.encoding = true;
+      canvas.toBlob(blob => {
+        if (captureRequest !== request) return;
+        captureRequest = null;
+        request.done(blob);
+        scheduleRender();
+      }, 'image/png');
+      return true;
+    },
+    dispose() { window.removeEventListener('galaxy-capture', onCapture); this.cancel(); },
+  };
+  window.addEventListener('galaxy-capture', onCapture);
+  const fields = bindFieldControls(invalidate);
+  const onContextLost = event => { event.preventDefault(); failRenderer(); };
+  canvas.addEventListener('webglcontextlost', onContextLost);
   canvas.style.cursor = "grab";
 
-  state.rafHandle = window.requestAnimationFrame(render);
+  invalidate();
 
   return {
     dispose() {
+      if (state.disposed) return;
       state.disposed = true;
       if (state.rafHandle !== null) {
         window.cancelAnimationFrame(state.rafHandle);
       }
       window.removeEventListener("galaxy-render-style", onStyleChange);
       resizeObserver?.disconnect();
-      if (worker) {
-        worker.postMessage({ kind: "disconnect" });
-        worker.terminate();
-      }
-      if (inlineSocket) {
-        inlineSocket.onmessage = null;
-        inlineSocket.onclose = null;
-        inlineSocket.onerror = null;
-        try {
-          inlineSocket.close();
-        } catch {
-          // already closed
-        }
-      }
-      for (const [name, handler] of Object.entries(handlers)) {
-        canvas.removeEventListener(name, handler);
-      }
+      stream?.dispose();
+      unbindInteractions();
+      frameCapture.dispose();
+      pendingFrame = null;
+      pendingBytes = new Uint8Array(0);
+      gpuQueue.reset(gl.isContextLost());
+      fields.dispose();
+      canvas.removeEventListener('webglcontextlost', onContextLost);
+      document.removeEventListener('visibilitychange', visibilityChanged);
       const extension = gl.getExtension("WEBGL_lose_context");
       restoreCanvas();
       if (extension) {

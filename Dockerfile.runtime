@@ -1,0 +1,43 @@
+# Build on the same CUDA toolchain as the Spark development image. The final
+# image contains only the server, browser assets, and its CUDA runtime libraries.
+FROM nvcr.io/nvidia/pytorch:26.06-py3 AS builder
+USER root
+ARG RUST_VERSION=1.97.0
+ARG WASM_PACK_VERSION=0.15.0
+ARG SIM_BUILD_REVISION=unknown
+ENV SIM_BUILD_REVISION=${SIM_BUILD_REVISION}
+ENV CMAKE_CUDA_ARCHITECTURES=121
+RUN apt-get update && apt-get install -y --no-install-recommends curl build-essential cmake pkg-config ca-certificates
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain ${RUST_VERSION}
+ENV PATH=/root/.cargo/bin:${PATH}
+RUN rustup target add wasm32-unknown-unknown && cargo install wasm-pack --version ${WASM_PACK_VERSION} --locked
+WORKDIR /build
+COPY Cargo.toml Cargo.lock ./
+COPY .cargo .cargo
+COPY crates crates
+RUN cargo build --locked --release -p sim-server
+RUN wasm-pack build crates/sim-viewer --target web --out-dir /build/viewer --release -- --locked
+# cuFFT loads its JIT/compiler dependencies dynamically; they do not all
+# appear in ldd. Preserve the matching NVRTC builtins names and symlinks.
+RUN mkdir -p /runtime-libs \
+    && cp -L /usr/local/cuda/lib64/libcudart.so.13 /usr/local/cuda/lib64/libcufft.so.12 /usr/local/cuda/lib64/libnvJitLink.so.13 /usr/local/cuda/lib64/libnvrtc.so.13 /runtime-libs/ \
+    && cp -a /usr/local/cuda/lib64/libnvrtc-builtins.so* /runtime-libs/
+
+FROM ubuntu:24.04 AS runtime
+RUN apt-get update && apt-get install -y --no-install-recommends libstdc++6 ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN useradd --uid 10001 --create-home galaxy && mkdir -p /data/snapshots /opt/galaxy && chown -R galaxy:galaxy /data /opt/galaxy
+COPY --from=builder /runtime-libs/ /usr/local/lib/
+RUN ldconfig
+COPY --from=builder /build/target/release/sim-server /opt/galaxy/sim-server
+COPY --from=builder /build/crates/sim-server/static/ /opt/galaxy/static/
+COPY --from=builder /build/viewer/ /opt/galaxy/static/viewer/
+ENV SIM_SERVER_ADDR=0.0.0.0:8080
+ENV SIM_STATIC_DIR=/opt/galaxy/static
+ENV SIM_SNAPSHOT_ROOT=/data/snapshots
+ENV NVIDIA_VISIBLE_DEVICES=all
+ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility
+USER galaxy
+WORKDIR /data
+EXPOSE 8080
+STOPSIGNAL SIGINT
+ENTRYPOINT ["/opt/galaxy/sim-server"]

@@ -1,0 +1,8 @@
+.git
+target
+output
+.claude
+node_modules
+tests/browser-smoke/node_modules
+crates/sim-server/static/viewer
+*.png

@@ -1,5 +1,5 @@
 import { createUiApp } from "./ui-app.mjs";
-import { tryBootRustViewer } from "./viewer-loader.mjs";
+import { tryBootRustViewer, shutdownViewers } from "./viewer-loader.mjs";
 
 const app = createUiApp({
   document,
@@ -7,6 +7,7 @@ const app = createUiApp({
   fetchImpl: fetch,
   WebSocketImpl: WebSocket,
   tryBootRustViewer,
+  shutdownViewers,
 });
 
 app.boot().catch((error) => {

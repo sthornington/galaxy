@@ -16,6 +16,7 @@ mod wasm {
     const MAX_BLEND_WINDOW_MS: f64 = 1500.0;
 
     type FrameSlot = Rc<RefCell<Option<Rc<PreviewFrame>>>>;
+    type AnimationSlot = Rc<RefCell<Option<Closure<dyn FnMut(f64)>>>>;
 
     #[derive(Clone, Copy)]
     enum DragMode {
@@ -60,7 +61,7 @@ mod wasm {
         websocket: WebSocket,
         canvas: HtmlCanvasElement,
         raf_handle: Rc<RefCell<Option<i32>>>,
-        animation: Rc<RefCell<Option<Closure<dyn FnMut(f64)>>>>,
+        animation: AnimationSlot,
         _frame: FrameSlot,
         _previous_frame: FrameSlot,
         _camera: Rc<RefCell<CameraState>>,
@@ -76,10 +77,17 @@ mod wasm {
         onmouseleave: Closure<dyn FnMut(MouseEvent)>,
         onwheel: Closure<dyn FnMut(WheelEvent)>,
         ondblclick: Closure<dyn FnMut(MouseEvent)>,
+        onresize: Closure<dyn FnMut(Event)>,
     }
 
     impl ViewerState {
         fn dispose(self) {
+            if let Some(window) = web_sys::window() {
+                let _ = window.remove_event_listener_with_callback(
+                    "resize",
+                    self.onresize.as_ref().unchecked_ref(),
+                );
+            }
             self.websocket.set_onmessage(None);
             self.websocket.set_onclose(None);
             self.websocket.set_onerror(None);
@@ -88,10 +96,10 @@ mod wasm {
             // points at, then break the closure's Rc self-cycle; otherwise
             // every boot leaks a permanently running render loop that keeps
             // painting stale frames over the next session.
-            if let Some(handle) = self.raf_handle.borrow_mut().take() {
-                if let Some(window) = web_sys::window() {
-                    let _ = window.cancel_animation_frame(handle);
-                }
+            if let Some(handle) = self.raf_handle.borrow_mut().take()
+                && let Some(window) = web_sys::window()
+            {
+                let _ = window.cancel_animation_frame(handle);
             }
             self.animation.borrow_mut().take();
             let _ = self.canvas.remove_event_listener_with_callback(
@@ -128,7 +136,6 @@ mod wasm {
     struct ProjectedParticle {
         x: f64,
         y: f64,
-        depth: f64,
         perspective: f64,
         radial_velocity_kms: f64,
         component: u32,
@@ -138,7 +145,6 @@ mod wasm {
     struct RenderParticle {
         x: f64,
         y: f64,
-        depth: f64,
         glow_radius: f64,
         core_radius: f64,
         glow_alpha: f64,
@@ -218,8 +224,7 @@ mod wasm {
         let blend_started_ms = Rc::new(RefCell::new(0.0));
         let blend_window_ms = Rc::new(RefCell::new(MIN_BLEND_WINDOW_MS));
         let blend_scheduled = Rc::new(RefCell::new(false));
-        let animation: Rc<RefCell<Option<Closure<dyn FnMut(f64)>>>> =
-            Rc::new(RefCell::new(None));
+        let animation: AnimationSlot = Rc::new(RefCell::new(None));
         let raf_handle: Rc<RefCell<Option<i32>>> = Rc::new(RefCell::new(None));
 
         let location = window.location();
@@ -250,7 +255,14 @@ mod wasm {
                     1.0,
                 );
                 let previous = previous_frame.borrow().clone();
-                draw_scene(&context, &canvas, previous.as_deref(), &current, alpha, camera);
+                draw_scene(
+                    &context,
+                    &canvas,
+                    previous.as_deref(),
+                    &current,
+                    alpha,
+                    camera,
+                );
             }
         };
 
@@ -310,24 +322,22 @@ mod wasm {
                                 );
                             }
                             if alpha < 1.0 {
-                                if let Some(callback) = animation_for_anim.borrow().as_ref() {
-                                    if let Ok(handle) = window_for_anim.request_animation_frame(
-                                        callback.as_ref().unchecked_ref(),
-                                    ) {
-                                        *raf_handle_for_anim.borrow_mut() = Some(handle);
-                                    }
+                                if let Some(callback) = animation_for_anim.borrow().as_ref()
+                                    && let Ok(handle) = window_for_anim
+                                        .request_animation_frame(callback.as_ref().unchecked_ref())
+                                {
+                                    *raf_handle_for_anim.borrow_mut() = Some(handle);
                                 }
                             } else {
                                 *blend_scheduled_for_anim.borrow_mut() = false;
                             }
                         }));
                 }
-                if let Some(callback) = animation.borrow().as_ref() {
-                    if let Ok(handle) =
+                if let Some(callback) = animation.borrow().as_ref()
+                    && let Ok(handle) =
                         window.request_animation_frame(callback.as_ref().unchecked_ref())
-                    {
-                        *raf_handle.borrow_mut() = Some(handle);
-                    }
+                {
+                    *raf_handle.borrow_mut() = Some(handle);
                 }
             }
         };
@@ -348,7 +358,16 @@ mod wasm {
                         match decode_preview_packet(&bytes) {
                             Ok(decoded) => {
                                 if let Some(current) = frame.borrow().as_ref() {
-                                    if decoded.sim_time_myr <= current.sim_time_myr + 1.0e-9 {
+                                    let stale = if decoded.frame_sequence != 0
+                                        || current.frame_sequence != 0
+                                    {
+                                        decoded.frame_sequence <= current.frame_sequence
+                                    } else {
+                                        decoded.sim_time_myr <= current.sim_time_myr
+                                            && decoded.sampling_generation
+                                                == current.sampling_generation
+                                    };
+                                    if stale {
                                         return;
                                     }
                                 }
@@ -365,6 +384,9 @@ mod wasm {
                                     // did not change between frames.
                                     .filter(|current| {
                                         current.particles.len() == decoded.particles.len()
+                                            && current.sampling_generation
+                                                == decoded.sampling_generation
+                                            && current.sim_time_myr < decoded.sim_time_myr
                                     })
                                     .cloned();
                                 *previous_frame.borrow_mut() =
@@ -470,8 +492,7 @@ mod wasm {
                     }
                     DragMode::Orbit => {
                         camera_state.yaw -= dx * 0.006;
-                        camera_state.pitch =
-                            clamp(camera_state.pitch - dy * 0.006, -1.45, 1.45);
+                        camera_state.pitch = clamp(camera_state.pitch - dy * 0.006, -1.45, 1.45);
                     }
                 }
                 camera_state.last_x = next_x;
@@ -513,7 +534,11 @@ mod wasm {
                 event.prevent_default();
                 let mut camera_state = camera.borrow_mut();
                 camera_state.auto_frame = false;
-                let factor = if event.delta_y() < 0.0 { 0.78 } else { 1.0 / 0.78 };
+                let factor = if event.delta_y() < 0.0 {
+                    0.78
+                } else {
+                    1.0 / 0.78
+                };
 
                 // Zoom toward the cursor: keep the world point under the
                 // pointer roughly fixed on screen by sliding the focus toward
@@ -556,6 +581,19 @@ mod wasm {
         };
         canvas.add_event_listener_with_callback("dblclick", ondblclick.as_ref().unchecked_ref())?;
 
+        let onresize = {
+            let context = context.clone();
+            let canvas = canvas.clone();
+            let frame = frame.clone();
+            let camera = camera.clone();
+            Closure::<dyn FnMut(Event)>::new(move |_event: Event| {
+                if let Some(current) = frame.borrow().as_ref() {
+                    draw_scene(&context, &canvas, None, current, 1.0, &camera.borrow());
+                }
+            })
+        };
+        window.add_event_listener_with_callback("resize", onresize.as_ref().unchecked_ref())?;
+
         VIEWER_STATE.with(|state| {
             *state.borrow_mut() = Some(ViewerState {
                 websocket: ws,
@@ -577,6 +615,7 @@ mod wasm {
                 onmouseleave,
                 onwheel,
                 ondblclick,
+                onresize,
             });
         });
 
@@ -588,8 +627,7 @@ mod wasm {
     }
 
     fn normalize3(vector: [f64; 3]) -> [f64; 3] {
-        let length =
-            (vector[0] * vector[0] + vector[1] * vector[1] + vector[2] * vector[2]).sqrt();
+        let length = (vector[0] * vector[0] + vector[1] * vector[1] + vector[2] * vector[2]).sqrt();
         if length <= f64::EPSILON {
             [0.0, 0.0, 0.0]
         } else {
@@ -722,14 +760,11 @@ mod wasm {
         let basis = camera_basis(camera);
         let focal_length = (width.min(height) * 0.5) / (fov * 0.5).tan();
         let dir = normalize3([
-            basis.forward[0]
-                + basis.right[0] * ((cursor_x - width * 0.5) / focal_length)
+            basis.forward[0] + basis.right[0] * ((cursor_x - width * 0.5) / focal_length)
                 - basis.up[0] * ((cursor_y - height * 0.5) / focal_length),
-            basis.forward[1]
-                + basis.right[1] * ((cursor_x - width * 0.5) / focal_length)
+            basis.forward[1] + basis.right[1] * ((cursor_x - width * 0.5) / focal_length)
                 - basis.up[1] * ((cursor_y - height * 0.5) / focal_length),
-            basis.forward[2]
-                + basis.right[2] * ((cursor_x - width * 0.5) / focal_length)
+            basis.forward[2] + basis.right[2] * ((cursor_x - width * 0.5) / focal_length)
                 - basis.up[2] * ((cursor_y - height * 0.5) / focal_length),
         ]);
         let along = dot3(dir, basis.forward);
@@ -775,7 +810,7 @@ mod wasm {
         height: f64,
         camera: &CameraState,
     ) -> Option<ProjectedParticle> {
-        let (x, y, depth, perspective, forward) = project_point(
+        let (x, y, _depth, perspective, forward) = project_point(
             [
                 f64::from(particle.position_kpc[0]),
                 f64::from(particle.position_kpc[1]),
@@ -789,7 +824,6 @@ mod wasm {
         Some(ProjectedParticle {
             x,
             y,
-            depth,
             perspective,
             radial_velocity_kms: dot3(
                 [
@@ -852,7 +886,6 @@ mod wasm {
         Some(RenderParticle {
             x: projected.x,
             y: projected.y,
-            depth: projected.depth,
             glow_radius: (0.52 * render_luminosity * size_scale).max(0.08),
             core_radius: (0.12 * render_luminosity * size_scale).max(0.03),
             glow_alpha: clamp(0.0032 * render_luminosity * alpha_scale, 0.0012, 0.012),
@@ -875,27 +908,31 @@ mod wasm {
 
         let position = [
             f64::from(previous.position_kpc[0])
-                + (f64::from(current.position_kpc[0]) - f64::from(previous.position_kpc[0])) * alpha,
+                + (f64::from(current.position_kpc[0]) - f64::from(previous.position_kpc[0]))
+                    * alpha,
             f64::from(previous.position_kpc[1])
-                + (f64::from(current.position_kpc[1]) - f64::from(previous.position_kpc[1])) * alpha,
+                + (f64::from(current.position_kpc[1]) - f64::from(previous.position_kpc[1]))
+                    * alpha,
             f64::from(previous.position_kpc[2])
-                + (f64::from(current.position_kpc[2]) - f64::from(previous.position_kpc[2])) * alpha,
+                + (f64::from(current.position_kpc[2]) - f64::from(previous.position_kpc[2]))
+                    * alpha,
         ];
-        let (x, y, depth, perspective, forward) =
-            project_point(position, width, height, camera)?;
+        let (x, y, _depth, perspective, forward) = project_point(position, width, height, camera)?;
         let velocity = [
             f64::from(previous.velocity_kms[0])
-                + (f64::from(current.velocity_kms[0]) - f64::from(previous.velocity_kms[0])) * alpha,
+                + (f64::from(current.velocity_kms[0]) - f64::from(previous.velocity_kms[0]))
+                    * alpha,
             f64::from(previous.velocity_kms[1])
-                + (f64::from(current.velocity_kms[1]) - f64::from(previous.velocity_kms[1])) * alpha,
+                + (f64::from(current.velocity_kms[1]) - f64::from(previous.velocity_kms[1]))
+                    * alpha,
             f64::from(previous.velocity_kms[2])
-                + (f64::from(current.velocity_kms[2]) - f64::from(previous.velocity_kms[2])) * alpha,
+                + (f64::from(current.velocity_kms[2]) - f64::from(previous.velocity_kms[2]))
+                    * alpha,
         ];
 
         Some(ProjectedParticle {
             x,
             y,
-            depth,
             perspective,
             radial_velocity_kms: dot3(velocity, forward),
             component: current.component,
@@ -961,8 +998,6 @@ mod wasm {
                 }
             }
         }
-        projected.sort_by(|left, right| right.depth.total_cmp(&left.depth));
-
         let _ = context.set_global_composite_operation("lighter");
         for point in projected {
             let [r, g, b] = point.color;
@@ -974,7 +1009,13 @@ mod wasm {
                 "rgba({red}, {green}, {blue}, {})",
                 point.glow_alpha
             ));
-            let _ = context.arc(point.x, point.y, point.glow_radius, 0.0, std::f64::consts::TAU);
+            let _ = context.arc(
+                point.x,
+                point.y,
+                point.glow_radius,
+                0.0,
+                std::f64::consts::TAU,
+            );
             context.fill();
 
             context.begin_path();
@@ -982,7 +1023,13 @@ mod wasm {
                 "rgba({red}, {green}, {blue}, {})",
                 point.core_alpha
             ));
-            let _ = context.arc(point.x, point.y, point.core_radius, 0.0, std::f64::consts::TAU);
+            let _ = context.arc(
+                point.x,
+                point.y,
+                point.core_radius,
+                0.0,
+                std::f64::consts::TAU,
+            );
             context.fill();
         }
         let _ = context.set_global_composite_operation("source-over");
@@ -1015,8 +1062,10 @@ mod wasm {
         color: &str,
         width: f64,
     ) {
-        let (Some((x0, y0, _depth0, _perspective0, _forward0)), Some((x1, y1, _depth1, _perspective1, _forward1))) =
-            (start, end)
+        let (
+            Some((x0, y0, _depth0, _perspective0, _forward0)),
+            Some((x1, y1, _depth1, _perspective1, _forward1)),
+        ) = (start, end)
         else {
             return;
         };

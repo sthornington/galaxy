@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-OUT_DIR="$ROOT/crates/sim-server/static/viewer"
+viewer_project_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+viewer_output_dir="$viewer_project_dir/crates/sim-server/static/viewer"
 
-wasm-pack build "$ROOT/crates/sim-viewer" \
+wasm-pack build "$viewer_project_dir/crates/sim-viewer" \
   --target web \
-  --out-dir "$OUT_DIR" \
-  --release
+  --out-dir "$viewer_output_dir" \
+  --release -- --locked

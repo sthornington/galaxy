@@ -29,7 +29,7 @@ type FfiPreviewParticle = PreviewPacketParticle;
 const _: () = {
     assert!(std::mem::size_of::<FfiParticle>() == 88);
     assert!(std::mem::size_of::<FfiPreviewParticle>() == 32);
-    assert!(std::mem::size_of::<FfiDiagnostics>() == 72);
+    assert!(std::mem::size_of::<FfiDiagnostics>() == 96);
     assert!(std::mem::size_of::<FfiCreateParams>() == 128);
 };
 
@@ -43,6 +43,10 @@ struct FfiDiagnostics {
     kinetic_energy: f64,
     estimated_potential_energy: f64,
     total_momentum: [f64; 3],
+    required_substeps: u32,
+    selected_substeps: u32,
+    timestep_limited_steps: u64,
+    diagnostics_flags: u32,
 }
 
 #[repr(C)]
@@ -119,6 +123,29 @@ unsafe extern "C" {
         error_buffer: *mut c_char,
         error_buffer_len: usize,
     ) -> i32;
+    fn sim_cuda_checkpoint(
+        handle: *mut c_void,
+        out_bytes: *mut *mut u8,
+        out_len: *mut usize,
+        error_buffer: *mut c_char,
+        error_buffer_len: usize,
+    ) -> i32;
+    fn sim_cuda_free_checkpoint(bytes: *mut u8);
+    fn sim_cuda_diagnostics(
+        handle: *mut c_void,
+        diagnostics: *mut FfiDiagnostics,
+        error_buffer: *mut c_char,
+        error_buffer_len: usize,
+    ) -> i32;
+    fn sim_cuda_restore_checkpoint(
+        params: *const FfiCreateParams,
+        bytes: *const u8,
+        size: usize,
+        out_handle: *mut *mut c_void,
+        diagnostics: *mut FfiDiagnostics,
+        error_buffer: *mut c_char,
+        error_buffer_len: usize,
+    ) -> i32;
 }
 
 pub struct GpuBackend {
@@ -136,30 +163,96 @@ pub struct GpuBackend {
 unsafe impl Send for GpuBackend {}
 
 impl GpuBackend {
+    /// Synchronized current-time diagnostics without consuming deferred kicks.
+    /// Potential energy is exact softened Newtonian for N <= 4096, otherwise
+    /// a full-range tree estimate at theta <= 0.3 (not a conserved gas/PN energy).
+    pub fn diagnostics(&mut self) -> anyhow::Result<Diagnostics> {
+        let mut ffi = MaybeUninit::<FfiDiagnostics>::uninit();
+        let mut error = [0 as c_char; 512];
+        let code = unsafe {
+            sim_cuda_diagnostics(
+                self.handle,
+                ffi.as_mut_ptr(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if code != 0 {
+            return Err(anyhow!(decode_error(&error))).context("CUDA diagnostics failed");
+        }
+        let diagnostics = diagnostics_from_ffi(unsafe { ffi.assume_init() });
+        self.last_diagnostics = diagnostics.clone();
+        Ok(diagnostics)
+    }
+    /// Capture an exact continuation without applying deferred kicks or
+    /// otherwise changing the live simulation's integration schedule.
+    pub fn checkpoint_bytes(&mut self) -> anyhow::Result<Vec<u8>> {
+        let mut pointer = std::ptr::null_mut();
+        let mut len = 0;
+        let mut error = [0 as c_char; 512];
+        let code = unsafe {
+            sim_cuda_checkpoint(
+                self.handle,
+                &mut pointer,
+                &mut len,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if code != 0 {
+            return Err(anyhow!(decode_error(&error))).context("CUDA checkpoint capture failed");
+        }
+        anyhow::ensure!(!pointer.is_null(), "CUDA returned a null checkpoint");
+        let bytes = unsafe { std::slice::from_raw_parts(pointer, len).to_vec() };
+        unsafe {
+            sim_cuda_free_checkpoint(pointer);
+        }
+        Ok(bytes)
+    }
+
+    pub fn from_checkpoint(config: &SimulationConfig, bytes: &[u8]) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            bytes.len() >= 16 && &bytes[..8] == b"GCUDA001",
+            "unsupported CUDA checkpoint format"
+        );
+        let particle_count = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+        anyhow::ensure!(
+            particle_count > 0 && particle_count <= sim_core::MAX_PARTICLES,
+            "invalid checkpoint particle count"
+        );
+        let params = ffi_create_params(config, particle_count);
+        let mut handle = std::ptr::null_mut();
+        let mut ffi = MaybeUninit::<FfiDiagnostics>::uninit();
+        let mut error = [0 as c_char; 512];
+        let code = unsafe {
+            sim_cuda_restore_checkpoint(
+                &params,
+                bytes.as_ptr(),
+                bytes.len(),
+                &mut handle,
+                ffi.as_mut_ptr(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if code != 0 {
+            return Err(anyhow!(decode_error(&error))).context("CUDA checkpoint restore failed");
+        }
+        Ok(Self {
+            handle,
+            particle_count,
+            last_diagnostics: diagnostics_from_ffi(unsafe { ffi.assume_init() }),
+            preview_scratch: Vec::new(),
+            preview_packet_scratch: Vec::new(),
+            pending_preview_diagnostics: None,
+        })
+    }
+
     pub fn new(
         config: &SimulationConfig,
         initial_conditions: &InitialConditions,
     ) -> anyhow::Result<Self> {
-        let params = FfiCreateParams {
-            particle_count: initial_conditions.particles.len() as u64,
-            galaxy_count: config.galaxies.len() as u32,
-            grav_const_kpc_kms2_per_msun: config.gravity.grav_const_kpc_kms2_per_msun,
-            base_timestep_myr: config.integration.base_timestep_myr,
-            max_substeps: config.integration.max_substeps,
-            cfl_safety_factor: config.integration.cfl_safety_factor,
-            opening_angle: config.gravity.opening_angle,
-            mesh_resolution: config.gravity.mesh_resolution,
-            enable_smbh_post_newtonian: u32::from(
-                config.relativity.enable_smbh_post_newtonian,
-            ),
-            gas_sound_speed_kms: config.gas.sound_speed_kms,
-            gas_viscosity_alpha: config.gas.viscosity_alpha,
-            gas_smoothing_eta: config.gas.smoothing_eta,
-            star_formation_efficiency: config.gas.star_formation_efficiency,
-            star_formation_density_msun_kpc3: config.gas.star_formation_density_msun_kpc3,
-            feedback_accel: config.gas.feedback_accel,
-            feedback_radius_kpc: config.gas.feedback_radius_kpc,
-        };
+        let params = ffi_create_params(config, initial_conditions.particles.len() as u64);
         let ffi_particles: Vec<FfiParticle> = initial_conditions
             .particles
             .iter()
@@ -214,7 +307,30 @@ impl GpuBackend {
         self.last_diagnostics = diagnostics.clone();
         Ok(diagnostics)
     }
+}
 
+fn ffi_create_params(config: &SimulationConfig, particle_count: u64) -> FfiCreateParams {
+    FfiCreateParams {
+        particle_count,
+        galaxy_count: config.galaxies.len() as u32,
+        grav_const_kpc_kms2_per_msun: config.gravity.grav_const_kpc_kms2_per_msun,
+        base_timestep_myr: config.integration.base_timestep_myr,
+        max_substeps: config.integration.max_substeps,
+        cfl_safety_factor: config.integration.cfl_safety_factor,
+        opening_angle: config.gravity.opening_angle,
+        mesh_resolution: config.gravity.mesh_resolution,
+        enable_smbh_post_newtonian: u32::from(config.relativity.enable_smbh_post_newtonian),
+        gas_sound_speed_kms: config.gas.sound_speed_kms,
+        gas_viscosity_alpha: config.gas.viscosity_alpha,
+        gas_smoothing_eta: config.gas.smoothing_eta,
+        star_formation_efficiency: config.gas.star_formation_efficiency,
+        star_formation_density_msun_kpc3: config.gas.star_formation_density_msun_kpc3,
+        feedback_accel: config.gas.feedback_accel,
+        feedback_radius_kpc: config.gas.feedback_radius_kpc,
+    }
+}
+
+impl GpuBackend {
     pub fn advance(&mut self, steps: u32) -> anyhow::Result<Diagnostics> {
         let mut ffi = MaybeUninit::<FfiDiagnostics>::uninit();
         let mut error_buffer = [0 as c_char; 512];
@@ -352,7 +468,10 @@ impl GpuBackend {
         self.pending_preview_diagnostics = None;
         // Hand the encoded packet to the caller instead of cloning it; the
         // scratch buffer re-reserves on the next encode either way.
-        Ok(Some((std::mem::take(&mut self.preview_packet_scratch), diagnostics)))
+        Ok(Some((
+            std::mem::take(&mut self.preview_packet_scratch),
+            diagnostics,
+        )))
     }
 
     pub fn preview_packet_bytes(&mut self, budget: u32) -> anyhow::Result<(Vec<u8>, Diagnostics)> {
@@ -366,12 +485,17 @@ impl GpuBackend {
             &diagnostics,
             &self.preview_scratch[..out_count as usize],
         );
-        Ok((std::mem::take(&mut self.preview_packet_scratch), diagnostics))
+        Ok((
+            std::mem::take(&mut self.preview_packet_scratch),
+            diagnostics,
+        ))
     }
 
     pub fn preview_frame(&mut self, budget: u32) -> anyhow::Result<PreviewFrame> {
         let out_count = self.fill_preview_scratch(budget)?;
         Ok(PreviewFrame {
+            frame_sequence: 0,
+            sampling_generation: 0,
             sim_time_myr: self.last_diagnostics.sim_time_myr,
             diagnostics: Diagnostics {
                 preview_count: out_count,
@@ -466,6 +590,11 @@ fn diagnostics_from_ffi(ffi: FfiDiagnostics) -> Diagnostics {
         dt_myr: ffi.dt_myr,
         kinetic_energy: ffi.kinetic_energy,
         estimated_potential_energy: ffi.estimated_potential_energy,
+        required_substeps: ffi.required_substeps,
+        selected_substeps: ffi.selected_substeps,
+        timestep_limited_steps: ffi.timestep_limited_steps,
+        velocities_synchronized: ffi.diagnostics_flags & 1 != 0,
+        potential_energy_available: ffi.diagnostics_flags & 2 != 0,
         total_momentum: Vec3::new(
             ffi.total_momentum[0],
             ffi.total_momentum[1],
@@ -505,10 +634,12 @@ fn particle_from_ffi(particle: FfiParticle) -> Particle {
 fn decode_error(bytes: &[c_char]) -> String {
     // The native side always NUL-terminates via snprintf; fall back to the
     // whole buffer if it somehow did not.
-    let bytes: Vec<u8> = bytes.iter().map(|byte| *byte as u8).collect();
-    CStr::from_bytes_until_nul(&bytes)
+    // c_char is signed on x86 and unsigned on AArch64; the representation is
+    // always one byte. The slice remains bounded by the native error buffer.
+    let bytes = unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<u8>(), bytes.len()) };
+    CStr::from_bytes_until_nul(bytes)
         .map(|message| message.to_string_lossy().trim().to_string())
-        .unwrap_or_else(|_| String::from_utf8_lossy(&bytes).trim().to_string())
+        .unwrap_or_else(|_| String::from_utf8_lossy(bytes).trim().to_string())
 }
 
 #[cfg(test)]
@@ -605,6 +736,691 @@ mod tests {
         );
     }
 
+    // A cold, nearly force-free gas lattice isolates physical source clocks.
+    // color_rgba[0] is a stable fixture ID, so comparisons survive reordering.
+    fn formation_fixture() -> (SimulationConfig, InitialConditions) {
+        let mut config = small_test_config();
+        config.galaxies.truncate(1);
+        config.gravity.mesh_resolution = [16; 3];
+        config.gravity.grav_const_kpc_kms2_per_msun = 1.0e-10;
+        config.integration.base_timestep_myr = 1.0;
+        config.integration.max_substeps = 1;
+        config.gas.sound_speed_kms = 0.0;
+        config.gas.viscosity_alpha = 0.0;
+        config.gas.smoothing_eta = 0.1;
+        config.gas.star_formation_efficiency = 1_000.0;
+        config.gas.star_formation_density_msun_kpc3 = 1.0;
+        config.gas.feedback_accel = 0.02;
+        config.gas.feedback_radius_kpc = 0.25;
+        let mut particles = vec![Particle {
+            galaxy_index: 0,
+            component: ParticleComponent::Smbh,
+            position_kpc: Vec3::ZERO,
+            velocity_kms: Vec3::ZERO,
+            mass_msun: 0.0,
+            softening_kpc: 0.01,
+            color_rgba: [0.0; 4],
+        }];
+        for x in 0..4 {
+            for y in 0..4 {
+                for z in 0..4 {
+                    particles.push(Particle {
+                        galaxy_index: 0,
+                        component: ParticleComponent::Gas,
+                        position_kpc: Vec3::new(x as f64 - 1.5, y as f64 - 1.5, z as f64 - 1.5)
+                            * 0.01,
+                        velocity_kms: Vec3::ZERO,
+                        mass_msun: 1.0,
+                        softening_kpc: 0.02,
+                        color_rgba: [particles.len() as f32, 0.0, 0.0, 1.0],
+                    });
+                }
+            }
+        }
+        (
+            config,
+            InitialConditions {
+                seed: 42,
+                particles,
+                total_mass_msun: 64.0,
+            },
+        )
+    }
+
+    fn download_by_fixture_id(backend: &mut GpuBackend) -> Vec<Particle> {
+        let mut particles = backend.download_particles().unwrap();
+        particles.sort_by(|a, b| a.color_rgba[0].total_cmp(&b.color_rgba[0]));
+        particles
+    }
+
+    fn assert_same_fixture_state(a: &mut GpuBackend, b: &mut GpuBackend) {
+        let a = download_by_fixture_id(a);
+        let b = download_by_fixture_id(b);
+        assert_eq!(a.len(), b.len());
+        for (a, b) in a.iter().zip(b.iter()) {
+            assert_eq!(a.component, b.component);
+            // Independent CUDA streams can order floating-point CIC atomics
+            // differently. Continuation is checked to roundoff, while the
+            // serialized physical/cache state is compared byte-for-byte below.
+            assert!(
+                (a.position_kpc - b.position_kpc).length()
+                    <= 1.0e-12 * a.position_kpc.length().max(1.0),
+                "position id={}",
+                a.color_rgba[0]
+            );
+            assert!(
+                (a.velocity_kms - b.velocity_kms).length()
+                    <= 1.0e-12 * a.velocity_kms.length().max(1.0),
+                "velocity id={} {:?} {:?}",
+                a.color_rgba[0],
+                a.velocity_kms,
+                b.velocity_kms
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires NVIDIA GPU"]
+    fn checkpoint_restores_exact_gas_clocks_and_does_not_perturb_capture() {
+        let _gpu_guard = lock_gpu();
+        let (config, ic) = formation_fixture();
+        let mut captured = GpuBackend::new(&config, &ic).unwrap();
+        let mut untouched = GpuBackend::new(&config, &ic).unwrap();
+        // Includes a true-t0 checkpoint and epochs with pending half kicks,
+        // converted gas, multiple birth cohorts and reused mesh forces.
+        for steps in [0, 17, 24] {
+            if steps > 0 {
+                captured.advance(steps).unwrap();
+                untouched.advance(steps).unwrap();
+            }
+            let bytes = captured.checkpoint_bytes().unwrap();
+            let mut restored = GpuBackend::from_checkpoint(&config, &bytes).unwrap();
+            assert_eq!(
+                bytes,
+                restored.checkpoint_bytes().unwrap(),
+                "restored continuation is not byte-exact"
+            );
+            for _ in 0..3 {
+                captured.advance(1).unwrap();
+                untouched.advance(1).unwrap();
+                restored.advance(1).unwrap();
+            }
+            assert_same_fixture_state(&mut captured, &mut untouched);
+            assert_same_fixture_state(&mut captured, &mut restored);
+            // Exact cohorts/ages, while phase-space roundoff is checked above.
+            let a = captured.preview_frame(65).unwrap().particles;
+            let b = restored.preview_frame(65).unwrap().particles;
+            for (a, b) in a.iter().zip(&b) {
+                assert_eq!(a.component, b.component);
+                assert_eq!(a.age_ticks, b.age_ticks);
+            }
+            assert!(GpuBackend::from_checkpoint(&config, &bytes[..bytes.len() - 1]).is_err());
+            let mut different = config.clone();
+            different.gas.feedback_accel += 1.0;
+            assert!(GpuBackend::from_checkpoint(&different, &bytes).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires NVIDIA GPU"]
+    fn checkpoint_preserves_adaptive_bins_and_reused_mesh_forces() {
+        let _gpu_guard = lock_gpu();
+        let mut config = small_test_config();
+        // Avoid timestep-cap-driven chaotic close encounters in this sparse
+        // fixture: continuation accuracy requires a resolved integration.
+        config.integration.base_timestep_myr = 0.1;
+        config.integration.max_substeps = 16;
+        let mut ic = InitialConditions::generate(&config, 71).unwrap();
+        for (id, particle) in ic.particles.iter_mut().enumerate() {
+            particle.color_rgba[0] = id as f32;
+        }
+        let mut original = GpuBackend::new(&config, &ic).unwrap();
+        let mut independent = GpuBackend::new(&config, &ic).unwrap();
+        let diagnostics = original.advance(7).unwrap();
+        independent.advance(7).unwrap();
+        assert!(
+            diagnostics.selected_substeps > 1,
+            "fixture did not exercise adaptive substeps"
+        );
+        assert_eq!(diagnostics.timestep_limited_steps, 0);
+        let bytes = original.checkpoint_bytes().unwrap();
+        let mut resumed = GpuBackend::from_checkpoint(&config, &bytes).unwrap();
+        assert_eq!(bytes, resumed.checkpoint_bytes().unwrap());
+        for step in 0..5 {
+            original.advance(1).unwrap();
+            resumed.advance(1).unwrap();
+            independent.advance(1).unwrap();
+            let a = download_by_fixture_id(&mut original);
+            for (label, backend) in [("resumed", &mut resumed), ("independent", &mut independent)] {
+                let b = download_by_fixture_id(backend);
+                let mut maxima = [0.0_f64; 4];
+                for (a, b) in a.iter().zip(&b) {
+                    let dp = (a.position_kpc - b.position_kpc).length();
+                    let dv = (a.velocity_kms - b.velocity_kms).length();
+                    maxima[0] = maxima[0].max(dp);
+                    maxima[1] = maxima[1].max(dv);
+                    maxima[2] = maxima[2].max(dp / a.position_kpc.length().max(1.0));
+                    maxima[3] = maxima[3].max(dv / a.velocity_kms.length().max(1.0));
+                }
+                eprintln!(
+                    "checkpoint comparison step={step} {label}: max dp/dv/relp/relv={maxima:?}"
+                );
+            }
+        }
+        let a = download_by_fixture_id(&mut original);
+        let b = download_by_fixture_id(&mut resumed);
+        for (a, b) in a.iter().zip(b.iter()) {
+            assert_eq!(a.component, b.component);
+            // New CIC deposits use nondeterministic float atomic ordering.
+            assert!((a.position_kpc - b.position_kpc).length() < 1.0e-6);
+            assert!((a.velocity_kms - b.velocity_kms).length() < 1.0e-4);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires NVIDIA GPU"]
+    fn checkpoint_rejects_malformed_native_state_before_gpu_use() {
+        let _gpu_guard = lock_gpu();
+        let (config, ic) = formation_fixture();
+        let mut backend = GpuBackend::new(&config, &ic).unwrap();
+        let bytes = backend.checkpoint_bytes().unwrap();
+        // Native v1: 16-byte header, 120 fieldwise parameter bytes, then
+        // interval (4), four boolean tuning flags, capacities (12), particles.
+        const BOOLEAN_OFFSET: usize = 16 + 120 + 4;
+        const PARTICLE_OFFSET: usize = BOOLEAN_OFFSET + 4 + 12;
+        let scalar_start = PARTICLE_OFFSET + ic.particles.len() * 88;
+        let scalar_end = scalar_start + 274;
+        let anchors = scalar_end + 22 * ic.particles.len() + 8;
+        let preview = anchors + 4;
+        let sources = preview + 4 * 64;
+        let non_sources = sources + 4 * 64;
+        for (offset, value) in [
+            (BOOLEAN_OFFSET, vec![2]),
+            (PARTICLE_OFFSET, f64::NAN.to_le_bytes().to_vec()),
+            (PARTICLE_OFFSET, 1.0e300_f64.to_le_bytes().to_vec()),
+            (PARTICLE_OFFSET + 24, (-1.0e300_f64).to_le_bytes().to_vec()),
+            (PARTICLE_OFFSET + 48, 1.0e300_f64.to_le_bytes().to_vec()),
+            (PARTICLE_OFFSET + 56, 1.0e300_f64.to_le_bytes().to_vec()),
+            (PARTICLE_OFFSET + 48, (-1.0_f64).to_le_bytes().to_vec()),
+            (PARTICLE_OFFSET + 56, 0.0_f64.to_le_bytes().to_vec()),
+            (PARTICLE_OFFSET + 64, u32::MAX.to_le_bytes().to_vec()),
+            (PARTICLE_OFFSET + 68, 6_u32.to_le_bytes().to_vec()),
+            (PARTICLE_OFFSET - 8, 1_u32.to_le_bytes().to_vec()),
+            (
+                PARTICLE_OFFSET + ic.particles.len() * 88 + 34,
+                0_u32.to_le_bytes().to_vec(),
+            ), // t0 must rebuild the uninitialized mesh
+            (scalar_end - 40, 1.0_f64.to_le_bytes().to_vec()), // absent Green cache
+            (scalar_start, 1.0e300_f64.to_le_bytes().to_vec()),
+            (scalar_start + 18, 1.0e300_f64.to_le_bytes().to_vec()),
+            (scalar_start + 50, 1.0e300_f64.to_le_bytes().to_vec()),
+            (scalar_start + 74, 1.0e300_f64.to_le_bytes().to_vec()),
+            (scalar_start + 98, 1.0e-300_f64.to_le_bytes().to_vec()),
+            (scalar_start + 122, 1.0e300_f64.to_le_bytes().to_vec()),
+            (
+                scalar_end + 6 * ic.particles.len() + 4,
+                0.0_f32.to_le_bytes().to_vec(),
+            ),
+            (
+                scalar_end + 6 * ic.particles.len() + 4,
+                f32::MAX.to_le_bytes().to_vec(),
+            ),
+            (anchors, (-1_i32).to_le_bytes().to_vec()),
+            (anchors, 1_i32.to_le_bytes().to_vec()),
+            (preview, 0_i32.to_le_bytes().to_vec()),
+            (sources, 0_i32.to_le_bytes().to_vec()),
+            (non_sources, 1_i32.to_le_bytes().to_vec()),
+        ] {
+            let mut malformed = bytes.clone();
+            malformed[offset..offset + value.len()].copy_from_slice(&value);
+            assert!(
+                GpuBackend::from_checkpoint(&config, &malformed).is_err(),
+                "accepted corruption at byte {offset}"
+            );
+        }
+        // A valid checksum does not make uploaded tree links trustworthy.
+        // Corrupt a built cache's root child, escape and source interval.
+        backend.advance(1).unwrap();
+        let bytes = backend.checkpoint_bytes().unwrap();
+        let nodes = non_sources + 4 + 20 * ic.particles.len() + 24 * 64;
+        for (offset, value) in [
+            (nodes, f32::MAX.to_bits()), // finite but unsupported tree COM
+            (nodes + 48, 0_u32),         // root points to itself
+            (nodes + 48, u32::MAX - 1),  // out-of-range child
+            (nodes + 52, 0_u32),         // cyclic escape
+            (nodes + 56, 1_u32),         // incomplete root interval
+            (nodes + 60, 65_u32),        // interval beyond source array
+        ] {
+            let mut malformed = bytes.clone();
+            malformed[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            assert!(
+                GpuBackend::from_checkpoint(&config, &malformed).is_err(),
+                "accepted malformed tree at byte {offset}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires NVIDIA GPU"]
+    fn finite_extreme_inputs_are_rejected_and_large_gas_domains_are_bounded() {
+        let _gpu_guard = lock_gpu();
+        let (config, ic) = formation_fixture();
+        for field in 0..4 {
+            for magnitude in [1.0e300, -1.0e300] {
+                let mut malformed = ic.clone();
+                let p = &mut malformed.particles[1];
+                match field {
+                    0 => p.position_kpc.x = magnitude,
+                    1 => p.velocity_kms.y = magnitude,
+                    2 => p.mass_msun = magnitude,
+                    _ => p.softening_kpc = magnitude,
+                }
+                assert!(
+                    GpuBackend::new(&config, &malformed).is_err(),
+                    "accepted extreme finite particle field {field}"
+                );
+            }
+        }
+        for field in 0..5 {
+            let mut malformed = config.clone();
+            match field {
+                0 => malformed.gas.sound_speed_kms = 1.0e300,
+                1 => malformed.gas.feedback_radius_kpc = 1.0e300,
+                2 => malformed.gravity.grav_const_kpc_kms2_per_msun = 1.0e300,
+                3 => malformed.integration.base_timestep_myr = 1.0e300,
+                _ => malformed.gas.star_formation_efficiency = 1.0e300,
+            }
+            assert!(
+                GpuBackend::new(&malformed, &ic).is_err(),
+                "accepted extreme finite configuration field {field}"
+            );
+        }
+        // Near the documented position envelope, raw 0.25-kpc cell counts
+        // are enormous. Coarsening must stay bounded before integer casts.
+        let mut wide = ic.clone();
+        wide.particles.truncate(3);
+        wide.particles[1].position_kpc = Vec3::new(-1.0e8, -1.0e8, -1.0e8);
+        wide.particles[2].position_kpc = Vec3::new(1.0e8, 1.0e8, 1.0e8);
+        let mut backend = GpuBackend::new(&config, &wide).unwrap();
+        backend.advance(1).unwrap();
+        assert!(
+            backend.download_particles().unwrap().iter().all(|p| p
+                .position_kpc
+                .length()
+                .is_finite()
+                && p.velocity_kms.length().is_finite())
+        );
+        let bytes = backend.checkpoint_bytes().unwrap();
+        let mut restored = GpuBackend::from_checkpoint(&config, &bytes).unwrap();
+        assert_eq!(bytes, restored.checkpoint_bytes().unwrap());
+    }
+
+    #[test]
+    #[ignore = "requires NVIDIA GPU"]
+    fn checkpoint_roundtrips_after_all_gas_has_converted() {
+        let _gpu_guard = lock_gpu();
+        let (mut config, ic) = formation_fixture();
+        config.gas.star_formation_efficiency = 1.0e9;
+        let mut backend = GpuBackend::new(&config, &ic).unwrap();
+        backend.advance(8).unwrap();
+        assert!(
+            backend
+                .download_particles()
+                .unwrap()
+                .iter()
+                .all(|p| p.component != ParticleComponent::Gas)
+        );
+        let bytes = backend.checkpoint_bytes().unwrap();
+        let mut restored = GpuBackend::from_checkpoint(&config, &bytes).unwrap();
+        assert_eq!(bytes, restored.checkpoint_bytes().unwrap());
+        backend.advance(3).unwrap();
+        restored.advance(3).unwrap();
+        assert_same_fixture_state(&mut backend, &mut restored);
+    }
+
+    #[test]
+    #[ignore = "requires NVIDIA GPU"]
+    fn diagnostics_and_download_are_current_and_do_not_change_continuation() {
+        let _gpu_guard = lock_gpu();
+        let (config, ic) = formation_fixture();
+        let mut observed = GpuBackend::new(&config, &ic).unwrap();
+        let mut untouched = GpuBackend::new(&config, &ic).unwrap();
+        let initial = observed.diagnostics().unwrap();
+        assert_eq!(initial.sim_time_myr, 0.0);
+        assert_eq!(initial.kinetic_energy, 0.0);
+        assert!(initial.estimated_potential_energy < 0.0);
+        assert!(initial.velocities_synchronized && initial.potential_energy_available);
+        for _ in 0..48 {
+            let fast = observed.advance(1).unwrap();
+            untouched.advance(1).unwrap();
+            assert!(!fast.velocities_synchronized && !fast.potential_energy_available);
+            assert_eq!(fast.estimated_potential_energy, 0.0);
+            let before = observed.checkpoint_bytes().unwrap();
+            let diagnostics = observed.diagnostics().unwrap();
+            let particles = observed.download_particles().unwrap();
+            let kinetic: f64 = particles
+                .iter()
+                .map(|p| 0.5 * p.mass_msun * p.velocity_kms.length_squared())
+                .sum();
+            assert!((diagnostics.kinetic_energy - kinetic).abs() <= 1.0e-12 * kinetic.max(1.0));
+            assert_eq!(
+                before,
+                observed.checkpoint_bytes().unwrap(),
+                "observation changed continuation bytes"
+            );
+        }
+        assert_same_fixture_state(&mut observed, &mut untouched);
+    }
+
+    #[test]
+    #[ignore = "requires NVIDIA GPU"]
+    fn close_halo_pair_outside_baryon_bounds_retains_its_force() {
+        let _gpu_guard = lock_gpu();
+        let (mut config, mut ic) = formation_fixture();
+        config.gravity.grav_const_kpc_kms2_per_msun = 4.30091e-6;
+        config.integration.base_timestep_myr = 1.0e-5;
+        ic.particles.truncate(4);
+        ic.particles[1].component = ParticleComponent::Disk;
+        ic.particles[1].position_kpc = Vec3::ZERO;
+        for (index, p) in ic.particles.iter_mut().enumerate().skip(2) {
+            p.component = ParticleComponent::Halo;
+            p.mass_msun = 1.0e6;
+            p.position_kpc = Vec3::new(1000.0 + (index - 2) as f64 * 0.2, 0.0, 0.0);
+        }
+        let mut backend = GpuBackend::new(&config, &ic).unwrap();
+        backend.step(1).unwrap();
+        let actual = download_by_fixture_id(&mut backend);
+        for index in [2, 3] {
+            let p = &ic.particles[index];
+            let mut reference = Vec3::ZERO;
+            for (other, q) in ic.particles.iter().enumerate() {
+                if other == index {
+                    continue;
+                }
+                let delta = q.position_kpc - p.position_kpc;
+                let eps = p.softening_kpc.max(q.softening_kpc);
+                reference += delta
+                    * (config.gravity.grav_const_kpc_kms2_per_msun * q.mass_msun
+                        / (delta.length_squared() + eps * eps).powf(1.5));
+            }
+            let measured = actual[index].velocity_kms
+                / (config.integration.base_timestep_myr * 1.022_712_165_053_707_7e-3);
+            let error = (measured - reference).length() / reference.length();
+            assert!(
+                error < 0.005,
+                "outer halo pair lost local force: relative error={error}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires NVIDIA GPU"]
+    fn compact_mixed_softening_sources_match_their_individual_force_laws() {
+        let _gpu_guard = lock_gpu();
+        let (mut config, mut ic) = formation_fixture();
+        config.gravity.grav_const_kpc_kms2_per_msun = 4.30091e-6;
+        config.integration.base_timestep_myr = 1.0e-6;
+        ic.particles[0].softening_kpc = 0.001;
+        for (index, p) in ic.particles.iter_mut().enumerate().skip(1) {
+            p.component = ParticleComponent::Disk;
+            p.mass_msun = 1.0e6;
+            p.position_kpc = Vec3::new(0.1, 0.0, 0.0);
+            p.softening_kpc = if index % 2 == 0 { 0.001 } else { 1.0 };
+        }
+        let reference: f64 = ic
+            .particles
+            .iter()
+            .skip(1)
+            .map(|p| {
+                config.gravity.grav_const_kpc_kms2_per_msun * p.mass_msun * 0.1
+                    / (0.01 + p.softening_kpc.powi(2)).powf(1.5)
+            })
+            .sum();
+        let mut backend = GpuBackend::new(&config, &ic).unwrap();
+        backend.advance(1).unwrap();
+        let measured = download_by_fixture_id(&mut backend)[0].velocity_kms.x
+            / (config.integration.base_timestep_myr * 0.001022712165045695);
+        assert!(
+            (measured / reference - 1.0).abs() < 0.005,
+            "mixed-softening node collapsed distinct force laws: measured={measured}, expected={reference}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires NVIDIA GPU"]
+    fn coincident_softened_cloud_is_finite_and_scales_without_pair_enumeration() {
+        let _gpu_guard = lock_gpu();
+        let (mut config, mut ic) = formation_fixture();
+        config.integration.base_timestep_myr = 1.0e-5;
+        config.gravity.grav_const_kpc_kms2_per_msun = 1.0;
+        let mut cloud_particle = ic.particles[1].clone();
+        cloud_particle.component = ParticleComponent::Disk;
+        cloud_particle.position_kpc = Vec3::ZERO;
+        cloud_particle.softening_kpc = 0.2;
+        let mut timings = Vec::new();
+        for count in [1, 31, 32, 33, 63, 65, 1024, 8192, 65_536] {
+            ic.particles.truncate(1);
+            ic.particles
+                .extend(std::iter::repeat_n(cloud_particle.clone(), count));
+            let mut backend = GpuBackend::new(&config, &ic).unwrap();
+            let start = std::time::Instant::now();
+            backend.advance(3).unwrap();
+            let particles = backend.download_particles().unwrap();
+            let elapsed = start.elapsed().as_secs_f64();
+            let max_speed = particles
+                .iter()
+                .map(|p| p.velocity_kms.length())
+                .fold(0.0, f64::max);
+            assert!(
+                max_speed < 1.0e-5,
+                "coincident cloud acquired self-force: {max_speed}"
+            );
+            assert!(
+                particles
+                    .iter()
+                    .all(|p| p.position_kpc.length().is_finite())
+            );
+            if count <= 65 {
+                let bytes = backend.checkpoint_bytes().unwrap();
+                let mut restored = GpuBackend::from_checkpoint(&config, &bytes).unwrap();
+                assert_eq!(bytes, restored.checkpoint_bytes().unwrap());
+                restored.advance(1).unwrap();
+                assert!(restored.download_particles().unwrap().iter().all(|p| {
+                    p.position_kpc.length().is_finite() && p.velocity_kms.length() < 1.0e-5
+                }));
+            } else {
+                timings.push((count, elapsed));
+            }
+        }
+        eprintln!("coincident softened cloud (3 steps, seconds): {timings:?}");
+        // Very generous ratio: a genuine all-pairs path grows ~64x from 8K
+        // to 64K, whereas tree construction is linearithmic plus fixed FFTs.
+        assert!(
+            timings[2].1 < timings[1].1 * 20.0 + 0.25,
+            "dense traversal regressed to pair enumeration: {timings:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires NVIDIA GPU"]
+    fn gas_cfl_includes_pressure_and_reports_substep_cap() {
+        let _gpu_guard = lock_gpu();
+        let (mut config, ic) = formation_fixture();
+        config.gas.sound_speed_kms = 1000.0;
+        config.integration.max_substeps = 2;
+        let mut backend = GpuBackend::new(&config, &ic).unwrap();
+        let diagnostics = backend.advance(1).unwrap();
+        assert!(diagnostics.required_substeps > diagnostics.selected_substeps);
+        assert_eq!(diagnostics.selected_substeps, 2);
+        assert_eq!(diagnostics.timestep_limited_steps, 1);
+    }
+
+    #[test]
+    #[ignore = "requires NVIDIA GPU"]
+    fn zero_viscosity_is_continuous_with_a_negligible_positive_coefficient() {
+        let _gpu_guard = lock_gpu();
+        let (mut config, mut ic) = formation_fixture();
+        config.integration.base_timestep_myr = 0.01;
+        config.gas.star_formation_efficiency = 0.0;
+        config.gas.feedback_accel = 0.0;
+        config.gas.sound_speed_kms = 20.0;
+        for particle in &mut ic.particles {
+            particle.velocity_kms = particle.position_kpc * -100.0;
+        }
+        let mut outputs = Vec::new();
+        for alpha in [0.0, 1.0e-12, 1.0] {
+            config.gas.viscosity_alpha = alpha;
+            let mut backend = GpuBackend::new(&config, &ic).unwrap();
+            backend.advance(1).unwrap();
+            outputs.push(download_by_fixture_id(&mut backend));
+        }
+        let maximum_difference = |left: usize, right: usize| {
+            outputs[left]
+                .iter()
+                .zip(&outputs[right])
+                .map(|(a, b)| (a.velocity_kms - b.velocity_kms).length())
+                .fold(0.0, f64::max)
+        };
+        assert!(maximum_difference(0, 1) < 1.0e-8);
+        assert!(
+            maximum_difference(0, 2) > 1.0e-5,
+            "fixture did not exercise viscosity"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires NVIDIA GPU"]
+    fn gas_birth_ages_and_feedback_are_independent_of_api_batching() {
+        let _gpu_guard = lock_gpu();
+        let (config, ic) = formation_fixture();
+        let mut batch = GpuBackend::new(&config, &ic).unwrap();
+        let mut repeated = GpuBackend::new(&config, &ic).unwrap();
+        batch.advance(64).unwrap();
+        for _ in 0..64 {
+            repeated.advance(1).unwrap();
+        }
+        let a = batch.preview_frame(65).unwrap();
+        let b = repeated.preview_frame(65).unwrap();
+        let ages = |frame: &sim_core::PreviewFrame| {
+            let mut ages: Vec<_> = frame
+                .particles
+                .iter()
+                .filter(|p| p.component == 5)
+                .map(|p| p.age_ticks)
+                .collect();
+            ages.sort_unstable();
+            ages
+        };
+        let birth_ages = ages(&a);
+        assert!(birth_ages.len() > 2 && birth_ages.len() < 64);
+        assert!(
+            birth_ages.first() < birth_ages.last(),
+            "fixture must form several age cohorts"
+        );
+        assert_eq!(birth_ages, ages(&b));
+        for (a, b) in download_by_fixture_id(&mut batch)
+            .iter()
+            .zip(download_by_fixture_id(&mut repeated))
+        {
+            assert_eq!(a.component, b.component);
+            assert!((a.position_kpc - b.position_kpc).length() < 1.0e-10);
+            assert!((a.velocity_kms - b.velocity_kms).length() < 1.0e-8);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires NVIDIA GPU"]
+    fn formation_epochs_follow_elapsed_time_when_substeps_are_refined() {
+        let _gpu_guard = lock_gpu();
+        let (mut config, ic) = formation_fixture();
+        config.gas.feedback_accel = 0.0;
+        let mut coarse = GpuBackend::new(&config, &ic).unwrap();
+        let mut fine = GpuBackend::new(&config, &ic).unwrap();
+        for _ in 0..64 {
+            coarse.step(1).unwrap();
+            fine.step(2).unwrap();
+        }
+        let a = download_by_fixture_id(&mut coarse);
+        let b = download_by_fixture_id(&mut fine);
+        assert!(
+            a.iter()
+                .any(|p| p.component == ParticleComponent::YoungStar)
+        );
+        assert!(a.iter().any(|p| p.component == ParticleComponent::Gas));
+        assert_eq!(
+            a.iter().map(|p| p.component).collect::<Vec<_>>(),
+            b.iter().map(|p| p.component).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    #[ignore = "requires NVIDIA GPU"]
+    fn cold_start_uses_acceleration_to_select_its_first_substeps() {
+        let _gpu_guard = lock_gpu();
+        let (mut config, mut ic) = formation_fixture();
+        config.gravity.grav_const_kpc_kms2_per_msun = 4.30091e-6;
+        config.integration.max_substeps = 2;
+        ic.particles.truncate(3);
+        for (i, p) in ic.particles.iter_mut().enumerate().skip(1) {
+            p.component = ParticleComponent::Disk;
+            p.mass_msun = 1.0e10;
+            p.position_kpc = Vec3::new(if i == 1 { -0.2 } else { 0.2 }, 0.0, 0.0);
+        }
+        let mut adaptive = GpuBackend::new(&config, &ic).unwrap();
+        config.integration.max_substeps = 1;
+        let mut explicit = GpuBackend::new(&config, &ic).unwrap();
+        adaptive.step(1).unwrap();
+        explicit.step(2).unwrap();
+        for (a, b) in download_by_fixture_id(&mut adaptive)
+            .iter()
+            .zip(download_by_fixture_id(&mut explicit))
+        {
+            // The massless center can legitimately enter the slow bin; this
+            // regression compares the accelerating massive pair.
+            if a.mass_msun == 0.0 {
+                continue;
+            }
+            assert!((a.position_kpc - b.position_kpc).length() < 1.0e-7);
+            assert!(
+                (a.velocity_kms - b.velocity_kms).length() < 1.0e-3,
+                "id={} adaptive={:?} explicit={:?}",
+                a.color_rgba[0],
+                a.velocity_kms,
+                b.velocity_kms
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires NVIDIA GPU"]
+    fn smbh_test_mass_1pn_correction_has_the_expected_radial_sign() {
+        let _gpu_guard = lock_gpu();
+        let (mut config, mut ic) = formation_fixture();
+        config.galaxies.push(config.galaxies[0].clone());
+        config.gravity.grav_const_kpc_kms2_per_msun = 4.30091e-6;
+        config.integration.base_timestep_myr = 1.0e-5;
+        ic.particles.truncate(2);
+        ic.particles[0].mass_msun = 1.0e10;
+        ic.particles[0].softening_kpc = 0.0001;
+        ic.particles[1].component = ParticleComponent::Smbh;
+        ic.particles[1].galaxy_index = 1;
+        ic.particles[1].mass_msun = 0.0;
+        ic.particles[1].softening_kpc = 0.0001;
+        ic.particles[1].position_kpc = Vec3::new(0.1, 0.0, 0.0);
+        config.relativity.enable_smbh_post_newtonian = false;
+        let mut newton = GpuBackend::new(&config, &ic).unwrap();
+        config.relativity.enable_smbh_post_newtonian = true;
+        let mut pn = GpuBackend::new(&config, &ic).unwrap();
+        newton.step(1).unwrap();
+        pn.step(1).unwrap();
+        let vn = download_by_fixture_id(&mut newton)[1].velocity_kms.x;
+        let vp = download_by_fixture_id(&mut pn)[1].velocity_kms.x;
+        let expected_fraction = 4.0 * config.gravity.grav_const_kpc_kms2_per_msun * 1.0e10
+            / ((0.1_f64.powi(2) + 0.0001_f64.powi(2)).sqrt() * 299_792.458_f64.powi(2));
+        assert!(vn < 0.0 && vp > vn);
+        assert!((((vp - vn) / -vn) / expected_fraction - 1.0).abs() < 1.0e-3);
+    }
+
     #[test]
     #[ignore = "requires NVIDIA GPU"]
     fn isolated_primary_galaxy_stays_compact_over_short_horizon() {
@@ -638,6 +1454,12 @@ mod tests {
         config.galaxies.truncate(1);
         config.name = "isolated-primary-core-spin".to_string();
         config.gravity.mesh_resolution = [128, 128, 64];
+        // Whole-galaxy masses on 157 particles cause collisional encounters,
+        // not a useful disk-equilibrium regression. Resolve each component
+        // while retaining the physical duration and structure thresholds.
+        config.galaxies[0].halo_particle_count = 4096;
+        config.galaxies[0].disk_particle_count = 2048;
+        config.galaxies[0].bulge_particle_count = 512;
 
         let initial_conditions = InitialConditions::generate(&config, 29).unwrap();
         let initial_spin = disk_angular_momentum_magnitude(&initial_conditions.particles);
@@ -702,9 +1524,7 @@ mod tests {
         };
 
         let mut backend = GpuBackend::new(&config, &initial_conditions).unwrap();
-        let Diagnostics {
-            sim_time_myr, ..
-        } = backend.advance(32).unwrap();
+        let Diagnostics { sim_time_myr, .. } = backend.advance(32).unwrap();
         assert!(sim_time_myr > 0.0);
 
         let particles = backend.download_particles().unwrap();
@@ -739,7 +1559,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires NVIDIA GPU"]
-    fn major_merger_debug_stays_structurally_bound_over_first_2_myr() {
+    fn major_merger_debug_stays_structurally_bound_over_first_4_myr() {
         let _gpu_guard = lock_gpu();
         let mut config = built_in_presets()
             .into_iter()
@@ -761,8 +1581,11 @@ mod tests {
         ];
 
         let mut backend = GpuBackend::new(&config, &initial_conditions).unwrap();
-        let diagnostics = backend.advance(20).unwrap();
-        assert!(diagnostics.sim_time_myr >= 2.0 - 1.0e-6);
+        // Preserve this regression's historical four-Myr duration even when
+        // the interactive preset's publication/base-step cadence changes.
+        let steps = (4.0 / config.integration.base_timestep_myr).round() as u32;
+        let diagnostics = backend.advance(steps).unwrap();
+        assert!(diagnostics.sim_time_myr >= 4.0 - 1.0e-6);
 
         let particles = backend.download_particles().unwrap();
         for (galaxy_index, initial) in initial_metrics.iter().enumerate() {
@@ -895,7 +1718,10 @@ mod tests {
             .length()
     }
 
-    fn galaxy_disk_metrics(particles: &[sim_core::Particle], galaxy_index: u32) -> GalaxyDiskMetrics {
+    fn galaxy_disk_metrics(
+        particles: &[sim_core::Particle],
+        galaxy_index: u32,
+    ) -> GalaxyDiskMetrics {
         let center = particles
             .iter()
             .find(|particle| {
@@ -965,8 +1791,7 @@ mod tests {
         if sorted_radii.is_empty() {
             return 0.0;
         }
-        let index =
-            ((sorted_radii.len() - 1) as f64 * quantile.clamp(0.0, 1.0)).round() as usize;
+        let index = ((sorted_radii.len() - 1) as f64 * quantile.clamp(0.0, 1.0)).round() as usize;
         sorted_radii[index]
     }
 
@@ -981,6 +1806,10 @@ mod tests {
         config.snapshots.directory = config.output_directory.clone();
         config.preview.particle_budget = 64;
         config.gravity.mesh_resolution = [64, 64, 32];
+        // Keep fixed-step regression horizons independent of preset cadence:
+        // 256 steps = 51.2 Myr, 192 = 38.4 Myr, and 50 = 10 Myr.
+        // Individual small-physics fixtures override this explicitly below.
+        config.integration.base_timestep_myr = 0.2;
         for galaxy in &mut config.galaxies {
             galaxy.halo_particle_count = 96;
             galaxy.disk_particle_count = 48;
@@ -1041,7 +1870,10 @@ mod tests {
         }
         let final_r50 = gas_median_radius(&particles);
         let ratio = final_r50 / initial_r50;
-        assert!(max_speed < 2000.0, "SPH launched gas to {max_speed:.0} km/s");
+        assert!(
+            max_speed < 2000.0,
+            "SPH launched gas to {max_speed:.0} km/s"
+        );
         assert!(
             (0.4..=2.5).contains(&ratio),
             "gas r50 drifted: initial={initial_r50:.2} final={final_r50:.2} ratio={ratio:.3}"

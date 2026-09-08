@@ -1,0 +1,22 @@
+name: CPU and browser contracts
+on:
+  push:
+  pull_request:
+jobs:
+  contracts:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.0
+        with:
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: cargo test --locked -p sim-core -p sim-lab-core
+      - run: cargo clippy --locked -p sim-core -p sim-lab-core --all-targets -- -D warnings
+      - run: cargo check --locked -p sim-viewer --target wasm32-unknown-unknown
+      - run: cargo fmt --all -- --check
+      - run: node --test tests/*.test.mjs
+      - run: python3 -m unittest discover -s tests -p 'test_*.py'

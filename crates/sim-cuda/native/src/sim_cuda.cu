@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdlib>
 #include <cstdio>
@@ -35,17 +36,15 @@ constexpr double kGlobalDomainGuardFraction = 0.03;
 constexpr double kShortRangeDomainPadding = 1.15;
 constexpr double kMinGlobalBoxLengthKpc = 64.0;
 constexpr double kMinShortRangeBoxLengthKpc = 8.0;
-constexpr double kMinShortRangeCellSizeKpc = 0.35;
-constexpr double kMaxShortRangeCellSizeKpc = 3.0;
-constexpr std::size_t kMaxShortRangeCells = 4u * 1024u * 1024u;
-constexpr int kMaxShortRangeAxisCells = 1024;
-constexpr int kShortRangeDirectNeighborhoodThresholdLowN = 768;
-constexpr int kShortRangeDirectNeighborhoodThresholdDefault = 256;
-// Coarsened mass/COM pyramid over the short-range grid. Level 0 is the fine
-// grid itself; each level halves the resolution until the top level is at most
-// 3 cells per axis so the per-particle interaction-list walk covers the whole
-// grid without any radius truncation.
-constexpr int kMaxPyramidLevels = 12;
+constexpr std::size_t kMaxGasCells = 4u * 1024u * 1024u;
+// Public galaxy inputs allow centers to 1e7 kpc and bulk velocities to
+// 1e5 km/s. Particle envelopes allow internal offsets/motions and escapers
+// while keeping every float-packed geometric operation representable.
+constexpr double kMaxParticlePositionKpc = 1.0e8;
+constexpr double kMaxParticleVelocityKms = 1.0e6;
+constexpr double kMaxParticleMassMsun = 1.0e16;
+constexpr double kMaxDomainExtentKpc = 1.0e9;
+constexpr double kMaxSimulationTimeMyr = 1.0e9;
 
 bool short_range_baryons_only() {
   static const bool enabled = []() {
@@ -83,6 +82,14 @@ bool particle_reorder_disabled() {
   return disabled;
 }
 
+bool scalar_tree_traversal() {
+  static const bool enabled = []() {
+    const char* value = std::getenv("SIM_CUDA_SCALAR_TREE");
+    return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
+  }();
+  return enabled;
+}
+
 int pm_substep_interval() {
   static const int interval = []() {
     const char* raw_value = std::getenv("SIM_CUDA_PM_SUBSTEP_INTERVAL");
@@ -99,33 +106,6 @@ int pm_substep_interval() {
   return interval;
 }
 
-double short_range_target_occupancy(const std::uint64_t particle_count) {
-  static const double override = []() {
-    const char* raw_value = std::getenv("SIM_CUDA_SHORT_RANGE_TARGET_OCCUPANCY");
-    if (raw_value == nullptr || raw_value[0] == '\0') {
-      return 0.0;
-    }
-    char* end = nullptr;
-    const double parsed = std::strtod(raw_value, &end);
-    if (end == raw_value || (end != nullptr && *end != '\0') || !(parsed > 0.0)) {
-      return 0.0;
-    }
-    return parsed;
-  }();
-  if (override > 0.0) {
-    return override;
-  }
-  // The short grid only spans the dense baryonic region now, so aim for a few
-  // particles per cell: most neighborhoods stay on the exact direct-sum path
-  // and the octant fallback only fires in cluster cores.
-  if (particle_count <= 300'000u) {
-    return 4.0;
-  }
-  if (particle_count <= 1'000'000u) {
-    return 6.0;
-  }
-  return 8.0;
-}
 
 bool profile_force_stages() {
   static const bool enabled = []() {
@@ -147,20 +127,20 @@ void flush_profile_stage(const char* label,
                std::chrono::duration<double, std::milli>(end - start).count());
 }
 
-// Per-level view of the coarsened cell pyramid, passed to the kick kernel by
-// value. Each level stores packed (com - short_origin, mass) float4 moments;
-// single-precision is ample for monopole approximations evaluated at least one
-// cell away, and one vector load per cell keeps the walk bandwidth-bound work
-// low.
-struct PyramidDeviceView {
-  int level_count = 0;
-  int nx[kMaxPyramidLevels] = {};
-  int ny[kMaxPyramidLevels] = {};
-  int nz[kMaxPyramidLevels] = {};
-  const float4* moments[kMaxPyramidLevels] = {};
+
+constexpr int kTreeLeafParticles = 32;
+struct GravityTreeNode {
+  float4 com_mass;
+  float4 lower;
+  float4 upper;
+  std::uint32_t left;
+  std::uint32_t escape;
+  std::uint32_t begin;
+  std::uint32_t end;
 };
 
 struct DeviceState {
+  SimCudaCreateParams create_params{};
   std::uint64_t particle_count = 0;
   std::uint32_t galaxy_count = 0;
   double grav_const = 0.0;
@@ -178,8 +158,8 @@ struct DeviceState {
   // and fused with the next advance's opening half-kick (no drift separates
   // them, so the force state is identical), eliminating one full force
   // evaluation per advance. Any externally visible phase-space read
-  // (sim_cuda_copy_particles) synchronizes first, so downloaded state is
-  // exact; preview and diagnostics tolerate the half-substep stagger.
+  // Downloads and fresh diagnostics synchronize an observation-only copy;
+  // fast advance summaries explicitly report staggered velocity provenance.
   bool half_kick_pending = false;
   double pending_fast_dt_myr = 0.0;
   double pending_slow_dt_myr = 0.0;
@@ -189,6 +169,9 @@ struct DeviceState {
   int mesh_age = 1000000;
   int pe_age = 1000000;
   double last_potential_energy = 0.0;
+  std::uint32_t required_substeps = 1;
+  std::uint32_t selected_substeps = 1;
+  std::uint64_t timestep_limited_steps = 0;
 
   int nx = 0;
   int ny = 0;
@@ -204,54 +187,25 @@ struct DeviceState {
   double tight_domain_origin[3] = {0.0, 0.0, 0.0};
   double tight_box_length[3] = {1.0, 1.0, 1.0};
 
-  int short_nx = 0;
-  int short_ny = 0;
-  int short_nz = 0;
-  std::size_t short_cell_count = 0;
-  std::size_t short_cell_capacity = 0;
-  double short_domain_origin[3] = {0.0, 0.0, 0.0};
-  double short_box_length[3] = {1.0, 1.0, 1.0};
-  double short_cell_size[3] = {1.0, 1.0, 1.0};
   double short_cutoff_kpc = 0.0;
   double short_pm_softening_kpc = 0.0;
 
-  // Coarsened pyramid over the fine short-range cells (levels 1..level_count-1;
-  // level 0 aliases short_cell_mass/short_cell_com_*).
-  int pyramid_level_count = 0;
-  int pyramid_nx[kMaxPyramidLevels] = {};
-  int pyramid_ny[kMaxPyramidLevels] = {};
-  int pyramid_nz[kMaxPyramidLevels] = {};
-  std::size_t pyramid_offset[kMaxPyramidLevels] = {};
-  std::size_t pyramid_total_cells = 0;
-  std::size_t pyramid_capacity = 0;
-  double* pyramid_mass = nullptr;
-  double* pyramid_com_x = nullptr;
-  double* pyramid_com_y = nullptr;
-  double* pyramid_com_z = nullptr;
-
-  // Packed single-precision interaction tables rebuilt each force update:
-  // per-cell moments for level 0 followed by the pyramid levels, plus the
-  // per-octant moments of the fine cells, all relative to short_domain_origin.
-  std::size_t moments_f4_capacity = 0;
-  float4* cell_moments_f4 = nullptr;
-  float4* octant_moments_f4 = nullptr;
-
   // Short-range sources gathered into sorted order as packed float4
-  // (position relative to the source's own cell center, mass) plus a separate
-  // softening array. Cell-relative fp32 keeps absolute position error around
+  // (position relative to the source's leaf center, mass) plus a separate
+  // softening array. Leaf-relative fp32 keeps absolute position error around
   // 1e-7 kpc, far below the smallest softening, at a quarter of the fp64 SoA
   // bandwidth.
   float4* sorted_source_posm = nullptr;
   float* sorted_source_softening = nullptr;
 
   // Particles that are not short-range sources (SMBHs, massless, filtered),
-  // processed after the cell-sorted targets so every particle gets kicked.
+  // processed after the Morton-sorted targets so every particle gets kicked.
   int* non_source_indices = nullptr;
   std::uint32_t non_source_count = 0;
 
   SimCudaParticle* particles = nullptr;
   // Double buffer + inverse permutation used to compact particles into
-  // cell-sorted order each force build, keeping every kernel's access pattern
+  // Morton-sorted order each force build, keeping every kernel's access pattern
   // coherent (PM deposit, drift, preview, and the kick's source loads).
   SimCudaParticle* particles_scratch = nullptr;
   int* inverse_index = nullptr;
@@ -272,6 +226,8 @@ struct DeviceState {
   // everything primordial. Permuted alongside the particles.
   float* birth_time_myr = nullptr;
   float* birth_time_scratch = nullptr;
+  std::uint64_t* particle_ids = nullptr;
+  std::uint64_t* particle_ids_scratch = nullptr;
   double star_formation_efficiency = 0.0;
   double star_formation_density = 0.0;
   double feedback_accel = 0.0;
@@ -279,7 +235,8 @@ struct DeviceState {
   int* young_star_indices = nullptr;
   std::uint32_t young_star_capacity = 0;
   std::uint32_t gas_capacity = 0;
-  std::uint64_t sph_build_counter = 0;
+  double formation_elapsed_myr = 0.0;
+  std::uint64_t formation_epoch = 0;
   int* gas_indices = nullptr;          // canonical index of each gas particle
   int* gas_cell_ids = nullptr;
   int* gas_sorted_canonical = nullptr; // canonical index per sorted gas slot
@@ -306,21 +263,23 @@ struct DeviceState {
   float* accel_mag = nullptr;
   float* accel_mag_scratch = nullptr;
   int* galaxy_smbh_indices = nullptr;
+  SimCudaParticle* smbh_sources = nullptr;
+  std::uint64_t* gravity_keys = nullptr;
+  unsigned long long* interaction_stats = nullptr;
+  int* gravity_parents = nullptr;
+  int* gravity_right = nullptr;
+  int* gravity_levels = nullptr;
+  int* gravity_leaf_starts = nullptr;
+  int* gravity_leaf_sizes = nullptr;
+  GravityTreeNode* gravity_nodes = nullptr;
+  double3* gravity_leaf_centers = nullptr;
+  std::uint32_t gravity_leaf_capacity = 0;
+  std::uint32_t gravity_allocation_capacity = 0;
+  std::uint32_t gravity_leaf_base = 0;
+  double gravity_origin[3] = {0.0, 0.0, 0.0};
   int* preview_visible_particle_indices = nullptr;
   int* short_source_particle_indices = nullptr;
-  int* short_sorted_cell_ids = nullptr;
   int* short_sorted_particle_indices = nullptr;
-  int* short_cell_start = nullptr;
-  int* short_cell_end = nullptr;
-  int* short_neighborhood_occupancy = nullptr;
-  double* short_cell_mass = nullptr;
-  double* short_cell_com_x = nullptr;
-  double* short_cell_com_y = nullptr;
-  double* short_cell_com_z = nullptr;
-  double* short_cell_octant_mass = nullptr;
-  double* short_cell_octant_com_x = nullptr;
-  double* short_cell_octant_com_y = nullptr;
-  double* short_cell_octant_com_z = nullptr;
   double* max_accel_sq = nullptr;
   std::uint32_t short_source_particle_count = 0;
   std::uint32_t preview_visible_particle_count = 0;
@@ -468,29 +427,11 @@ void destroy_state(DeviceState* state) {
   if (state->inverse_plan != 0) {
     cufftDestroy(state->inverse_plan);
   }
-  cudaFree(state->short_cell_com_z);
-  cudaFree(state->short_cell_com_y);
-  cudaFree(state->short_cell_com_x);
-  cudaFree(state->short_cell_mass);
-  cudaFree(state->short_cell_octant_com_z);
-  cudaFree(state->short_cell_octant_com_y);
-  cudaFree(state->short_cell_octant_com_x);
-  cudaFree(state->short_cell_octant_mass);
-  cudaFree(state->pyramid_com_z);
-  cudaFree(state->pyramid_com_y);
-  cudaFree(state->pyramid_com_x);
-  cudaFree(state->pyramid_mass);
-  cudaFree(state->cell_moments_f4);
-  cudaFree(state->octant_moments_f4);
   cudaFree(state->sorted_source_posm);
   cudaFree(state->sorted_source_softening);
   cudaFree(state->non_source_indices);
   cudaFree(state->max_accel_sq);
-  cudaFree(state->short_neighborhood_occupancy);
-  cudaFree(state->short_cell_end);
-  cudaFree(state->short_cell_start);
   cudaFree(state->short_sorted_particle_indices);
-  cudaFree(state->short_sorted_cell_ids);
   cudaFree(state->short_source_particle_indices);
   cudaFree(state->preview_visible_particle_indices);
   cudaFreeHost(state->preview_host_particles);
@@ -504,6 +445,16 @@ void destroy_state(DeviceState* state) {
   cudaFree(state->density_k);
   cudaFree(state->density_grid);
   cudaFree(state->galaxy_smbh_indices);
+  cudaFree(state->smbh_sources);
+  cudaFree(state->gravity_keys);
+  cudaFree(state->interaction_stats);
+  cudaFree(state->gravity_parents);
+  cudaFree(state->gravity_right);
+  cudaFree(state->gravity_levels);
+  cudaFree(state->gravity_leaf_starts);
+  cudaFree(state->gravity_leaf_sizes);
+  cudaFree(state->gravity_nodes);
+  cudaFree(state->gravity_leaf_centers);
   cudaFree(state->accel_mag_scratch);
   cudaFree(state->accel_mag);
   cudaFree(state->time_bins_scratch);
@@ -513,6 +464,8 @@ void destroy_state(DeviceState* state) {
   cudaFree(state->smoothing_h_scratch);
   cudaFree(state->birth_time_myr);
   cudaFree(state->birth_time_scratch);
+  cudaFree(state->particle_ids);
+  cudaFree(state->particle_ids_scratch);
   cudaFree(state->gas_indices);
   cudaFree(state->gas_cell_ids);
   cudaFree(state->gas_sorted_canonical);
@@ -572,6 +525,10 @@ void fill_basic_diagnostics(const DeviceState& state,
   diagnostics->preview_count = 0;
   diagnostics->sim_time_myr = state.sim_time_myr;
   diagnostics->dt_myr = dt_myr;
+  diagnostics->required_substeps = state.required_substeps;
+  diagnostics->selected_substeps = state.selected_substeps;
+  diagnostics->timestep_limited_steps = state.timestep_limited_steps;
+  diagnostics->diagnostics_flags = 0;
   thrust::device_ptr<SimCudaParticle> begin(state.particles);
   thrust::device_ptr<SimCudaParticle> end = begin + state.particle_count;
   const DiagnosticsTotals totals = thrust::transform_reduce(
@@ -881,6 +838,27 @@ struct SpeedAccessor {
   }
 };
 
+struct ParticleTimestepAccessor {
+  const SimCudaParticle* particles;
+  const float* accel_mag;
+  const float* smoothing_h;
+  const float4* gas_accel;
+  double cfl;
+  __device__ double operator()(const std::uint64_t index) const {
+    const auto p = particles[index];
+    const double acceleration = accel_mag[index];
+    double limit = acceleration > 0.0
+        ? sqrt(2.0 * cfl * p.softening_kpc / acceleration) / kKpcPerKmPerMyr : INFINITY;
+    if (p.component == 4u && gas_accel != nullptr) {
+      // w stores the maximum local acoustic/approach signal, including the
+      // Jeans pressure floor and the actual artificial-viscosity coefficient.
+      const double signal = gas_accel[index].w;
+      if (signal > 0.0) limit = fmin(limit, cfl * smoothing_h[index] / (signal * kKpcPerKmPerMyr));
+    }
+    return limit;
+  }
+};
+
 // Classifies each particle by whether it can take the doubled (slow) substep
 // without exceeding the allowed per-kick displacement; the 0.8 margin absorbs
 // velocity changes accrued mid-step before the next re-binning.
@@ -889,6 +867,7 @@ __global__ void assign_time_bins(const SimCudaParticle* __restrict__ particles,
                                  const std::uint64_t particle_count,
                                  const double slow_dt_myr,
                                  const double allowed_displacement_kpc,
+                                 const ParticleTimestepAccessor timestep,
                                  std::uint8_t* __restrict__ time_bins) {
   const std::uint64_t index =
       static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -903,7 +882,8 @@ __global__ void assign_time_bins(const SimCudaParticle* __restrict__ particles,
       static_cast<double>(accel_mag[index]) * kKpcPerKmPerMyr * kKpcPerKmPerMyr;
   const double displacement = speed_kms * slow_dt_myr * kKpcPerKmPerMyr +
                               0.5 * accel_kpc_per_myr2 * slow_dt_myr * slow_dt_myr;
-  time_bins[index] = displacement <= 0.8 * allowed_displacement_kpc ? 1 : 0;
+  time_bins[index] = displacement <= 0.8 * allowed_displacement_kpc &&
+      slow_dt_myr <= 0.8 * timestep(index) ? 1 : 0;
 }
 
 int update_simulation_domain_from_device(DeviceState* state,
@@ -922,6 +902,11 @@ int update_simulation_domain_from_device(DeviceState* state,
     for (int axis = 0; axis < 3; ++axis) {
       const double min_value = bounds.min_pos[axis];
       const double max_value = bounds.max_pos[axis];
+      if (!std::isfinite(min_value) || !std::isfinite(max_value) ||
+          min_value < -kMaxParticlePositionKpc || max_value > kMaxParticlePositionKpc) {
+        fill_error(error_buffer, error_buffer_len, "particle positions exceeded the supported CUDA domain");
+        return 1;
+      }
       const double short_min_value = bounds.short_min_pos[axis];
       const double short_max_value = bounds.short_max_pos[axis];
       const double range = std::max(1.0, max_value - min_value);
@@ -972,338 +957,6 @@ int update_simulation_domain_from_device(DeviceState* state,
   return 0;
 }
 
-int ensure_short_range_cell_storage(DeviceState* state,
-                                    const std::size_t required_cell_count,
-                                    char* error_buffer,
-                                    const std::size_t error_buffer_len) {
-  if (required_cell_count == 0) {
-    return 0;
-  }
-  if (required_cell_count <= state->short_cell_capacity &&
-      state->short_cell_start != nullptr &&
-      state->short_cell_end != nullptr &&
-      state->short_neighborhood_occupancy != nullptr) {
-    return 0;
-  }
-
-  cudaFree(state->short_cell_start);
-  cudaFree(state->short_cell_end);
-  cudaFree(state->short_neighborhood_occupancy);
-  cudaFree(state->short_cell_mass);
-  cudaFree(state->short_cell_com_x);
-  cudaFree(state->short_cell_com_y);
-  cudaFree(state->short_cell_com_z);
-  cudaFree(state->short_cell_octant_mass);
-  cudaFree(state->short_cell_octant_com_x);
-  cudaFree(state->short_cell_octant_com_y);
-  cudaFree(state->short_cell_octant_com_z);
-  cudaFree(state->octant_moments_f4);
-  state->octant_moments_f4 = nullptr;
-  state->short_cell_start = nullptr;
-  state->short_cell_end = nullptr;
-  state->short_neighborhood_occupancy = nullptr;
-  state->short_cell_mass = nullptr;
-  state->short_cell_com_x = nullptr;
-  state->short_cell_com_y = nullptr;
-  state->short_cell_com_z = nullptr;
-  state->short_cell_octant_mass = nullptr;
-  state->short_cell_octant_com_x = nullptr;
-  state->short_cell_octant_com_y = nullptr;
-  state->short_cell_octant_com_z = nullptr;
-  state->short_cell_capacity = 0;
-
-  cudaError_t cuda_status = cudaMalloc(reinterpret_cast<void**>(&state->short_cell_start),
-                                       sizeof(int) * required_cell_count);
-  if (cuda_status != cudaSuccess) {
-    if (error_buffer != nullptr && error_buffer_len > 0) {
-      std::snprintf(error_buffer,
-                    error_buffer_len,
-                    "cudaMalloc for short-range cell starts failed (%zu cells): %s",
-                    required_cell_count,
-                    cudaGetErrorString(cuda_status));
-    }
-    return 1;
-  }
-
-  cuda_status = cudaMalloc(reinterpret_cast<void**>(&state->short_cell_end),
-                           sizeof(int) * required_cell_count);
-  if (cuda_status != cudaSuccess) {
-    if (error_buffer != nullptr && error_buffer_len > 0) {
-      std::snprintf(error_buffer,
-                    error_buffer_len,
-                    "cudaMalloc for short-range cell ends failed (%zu cells): %s",
-                    required_cell_count,
-                    cudaGetErrorString(cuda_status));
-    }
-    return 1;
-  }
-
-  cuda_status = cudaMalloc(reinterpret_cast<void**>(&state->short_neighborhood_occupancy),
-                           sizeof(int) * required_cell_count);
-  if (cuda_status != cudaSuccess) {
-    if (error_buffer != nullptr && error_buffer_len > 0) {
-      std::snprintf(error_buffer,
-                    error_buffer_len,
-                    "cudaMalloc for short-range neighborhood occupancies failed (%zu cells): %s",
-                    required_cell_count,
-                    cudaGetErrorString(cuda_status));
-    }
-    return 1;
-  }
-
-  cuda_status = cudaMalloc(reinterpret_cast<void**>(&state->short_cell_mass),
-                           sizeof(double) * required_cell_count);
-  if (cuda_status != cudaSuccess) {
-    fill_cuda_error(error_buffer,
-                    error_buffer_len,
-                    "cudaMalloc for short-range cell masses failed",
-                    cuda_status);
-    return 1;
-  }
-  cuda_status = cudaMalloc(reinterpret_cast<void**>(&state->short_cell_com_x),
-                           sizeof(double) * required_cell_count);
-  if (cuda_status != cudaSuccess) {
-    fill_cuda_error(error_buffer,
-                    error_buffer_len,
-                    "cudaMalloc for short-range cell com_x failed",
-                    cuda_status);
-    return 1;
-  }
-  cuda_status = cudaMalloc(reinterpret_cast<void**>(&state->short_cell_com_y),
-                           sizeof(double) * required_cell_count);
-  if (cuda_status != cudaSuccess) {
-    fill_cuda_error(error_buffer,
-                    error_buffer_len,
-                    "cudaMalloc for short-range cell com_y failed",
-                    cuda_status);
-    return 1;
-  }
-  cuda_status = cudaMalloc(reinterpret_cast<void**>(&state->short_cell_com_z),
-                           sizeof(double) * required_cell_count);
-  if (cuda_status != cudaSuccess) {
-    fill_cuda_error(error_buffer,
-                    error_buffer_len,
-                    "cudaMalloc for short-range cell com_z failed",
-                    cuda_status);
-    return 1;
-  }
-
-  const std::size_t octant_count = required_cell_count * 8u;
-  cuda_status = cudaMalloc(reinterpret_cast<void**>(&state->short_cell_octant_mass),
-                           sizeof(double) * octant_count);
-  if (cuda_status != cudaSuccess) {
-    fill_cuda_error(error_buffer,
-                    error_buffer_len,
-                    "cudaMalloc for short-range cell octant masses failed",
-                    cuda_status);
-    return 1;
-  }
-  cuda_status = cudaMalloc(reinterpret_cast<void**>(&state->short_cell_octant_com_x),
-                           sizeof(double) * octant_count);
-  if (cuda_status != cudaSuccess) {
-    fill_cuda_error(error_buffer,
-                    error_buffer_len,
-                    "cudaMalloc for short-range cell octant com_x failed",
-                    cuda_status);
-    return 1;
-  }
-  cuda_status = cudaMalloc(reinterpret_cast<void**>(&state->short_cell_octant_com_y),
-                           sizeof(double) * octant_count);
-  if (cuda_status != cudaSuccess) {
-    fill_cuda_error(error_buffer,
-                    error_buffer_len,
-                    "cudaMalloc for short-range cell octant com_y failed",
-                    cuda_status);
-    return 1;
-  }
-  cuda_status = cudaMalloc(reinterpret_cast<void**>(&state->short_cell_octant_com_z),
-                           sizeof(double) * octant_count);
-  if (cuda_status != cudaSuccess) {
-    fill_cuda_error(error_buffer,
-                    error_buffer_len,
-                    "cudaMalloc for short-range cell octant com_z failed",
-                    cuda_status);
-    return 1;
-  }
-  cuda_status = cudaMalloc(reinterpret_cast<void**>(&state->octant_moments_f4),
-                           sizeof(float4) * octant_count);
-  if (cuda_status != cudaSuccess) {
-    fill_cuda_error(error_buffer,
-                    error_buffer_len,
-                    "cudaMalloc for packed octant moments failed",
-                    cuda_status);
-    return 1;
-  }
-
-  state->short_cell_capacity = required_cell_count;
-  return 0;
-}
-
-int update_short_range_grid(DeviceState* state,
-                            char* error_buffer,
-                            const std::size_t error_buffer_len) {
-  for (int axis = 0; axis < 3; ++axis) {
-    if (!std::isfinite(state->tight_box_length[axis]) || state->tight_box_length[axis] <= 0.0) {
-      if (error_buffer != nullptr && error_buffer_len > 0) {
-        std::snprintf(error_buffer,
-                      error_buffer_len,
-                      "invalid short-range box length on axis %d: %.6e",
-                      axis,
-                      state->tight_box_length[axis]);
-      }
-      return 1;
-    }
-  }
-  const double volume = std::max(1.0,
-                                 state->tight_box_length[0] *
-                                     state->tight_box_length[1] *
-                                     state->tight_box_length[2]);
-  const double target_cells = std::clamp(
-      static_cast<double>(state->particle_count) /
-          short_range_target_occupancy(state->particle_count),
-      1024.0,
-      static_cast<double>(kMaxShortRangeCells));
-  double target_cell_size = cbrt(volume / std::max(1.0, target_cells));
-  target_cell_size = std::clamp(target_cell_size,
-                                std::max(kMinShortRangeCellSizeKpc, state->max_softening_kpc * 4.0),
-                                kMaxShortRangeCellSizeKpc);
-  if (!std::isfinite(target_cell_size) || target_cell_size <= 0.0) {
-    if (error_buffer != nullptr && error_buffer_len > 0) {
-      std::snprintf(error_buffer,
-                    error_buffer_len,
-                    "invalid short-range cell size from volume %.6e and target_cells %.6e",
-                    volume,
-                    target_cells);
-    }
-    return 1;
-  }
-
-  int short_nx = 0;
-  int short_ny = 0;
-  int short_nz = 0;
-  std::size_t short_cell_count = 0;
-  double cell_size = target_cell_size;
-  for (int axis = 0; axis < 3; ++axis) {
-    cell_size = std::max(cell_size, state->tight_box_length[axis] / static_cast<double>(kMaxShortRangeAxisCells));
-  }
-  int guard_iterations = 0;
-  while (true) {
-    short_nx = std::max(4, static_cast<int>(ceil(state->tight_box_length[0] / cell_size)));
-    short_ny = std::max(4, static_cast<int>(ceil(state->tight_box_length[1] / cell_size)));
-    short_nz = std::max(4, static_cast<int>(ceil(state->tight_box_length[2] / cell_size)));
-    short_cell_count = static_cast<std::size_t>(short_nx) * static_cast<std::size_t>(short_ny) *
-                       static_cast<std::size_t>(short_nz);
-    if (short_cell_count <= kMaxShortRangeCells) {
-      break;
-    }
-    cell_size *= 1.1;
-    if (++guard_iterations > 64 || !std::isfinite(cell_size)) {
-      if (error_buffer != nullptr && error_buffer_len > 0) {
-        std::snprintf(error_buffer,
-                      error_buffer_len,
-                      "failed to size short-range grid: lengths=(%.6e, %.6e, %.6e) cell_size=%.6e cells=(%d,%d,%d)",
-                      state->tight_box_length[0],
-                      state->tight_box_length[1],
-                      state->tight_box_length[2],
-                      cell_size,
-                      short_nx,
-                      short_ny,
-                      short_nz);
-      }
-      return 1;
-    }
-  }
-
-  if (ensure_short_range_cell_storage(state, short_cell_count + 1, error_buffer, error_buffer_len) != 0) {
-    return 1;
-  }
-
-  state->short_nx = short_nx;
-  state->short_ny = short_ny;
-  state->short_nz = short_nz;
-  state->short_cell_count = short_cell_count;
-  for (int axis = 0; axis < 3; ++axis) {
-    state->short_domain_origin[axis] = state->tight_domain_origin[axis];
-    state->short_box_length[axis] = state->tight_box_length[axis];
-  }
-  state->short_cell_size[0] = state->short_box_length[0] / static_cast<double>(state->short_nx);
-  state->short_cell_size[1] = state->short_box_length[1] / static_cast<double>(state->short_ny);
-  state->short_cell_size[2] = state->short_box_length[2] / static_cast<double>(state->short_nz);
-  const double max_short_cell = std::max(state->short_cell_size[0],
-                                         std::max(state->short_cell_size[1], state->short_cell_size[2]));
-  const double max_pm_cell =
-      std::max(state->cell_size[0], std::max(state->cell_size[1], state->cell_size[2]));
-  state->short_pm_softening_kpc =
-      std::max(max_pm_cell * 1.25, 2.0 * state->max_softening_kpc);
-  state->short_cutoff_kpc =
-      std::max(4.5 * state->short_pm_softening_kpc, 1.5 * max_short_cell);
-
-  // Size the coarsened pyramid: halve the grid per level until the top level
-  // is at most 3 cells per axis, so the per-particle V-list walk covers the
-  // whole grid without truncation.
-  state->pyramid_level_count = 1;
-  state->pyramid_nx[0] = short_nx;
-  state->pyramid_ny[0] = short_ny;
-  state->pyramid_nz[0] = short_nz;
-  state->pyramid_offset[0] = 0;
-  std::size_t pyramid_cells = 0;
-  while (state->pyramid_level_count < kMaxPyramidLevels) {
-    const int level = state->pyramid_level_count;
-    const int prev_nx = state->pyramid_nx[level - 1];
-    const int prev_ny = state->pyramid_ny[level - 1];
-    const int prev_nz = state->pyramid_nz[level - 1];
-    if (prev_nx <= 3 && prev_ny <= 3 && prev_nz <= 3) {
-      break;
-    }
-    state->pyramid_nx[level] = (prev_nx + 1) / 2;
-    state->pyramid_ny[level] = (prev_ny + 1) / 2;
-    state->pyramid_nz[level] = (prev_nz + 1) / 2;
-    state->pyramid_offset[level] = pyramid_cells;
-    pyramid_cells += static_cast<std::size_t>(state->pyramid_nx[level]) *
-                     static_cast<std::size_t>(state->pyramid_ny[level]) *
-                     static_cast<std::size_t>(state->pyramid_nz[level]);
-    ++state->pyramid_level_count;
-  }
-  state->pyramid_total_cells = pyramid_cells;
-
-  if (pyramid_cells > state->pyramid_capacity) {
-    cudaFree(state->pyramid_mass);
-    cudaFree(state->pyramid_com_x);
-    cudaFree(state->pyramid_com_y);
-    cudaFree(state->pyramid_com_z);
-    state->pyramid_mass = nullptr;
-    state->pyramid_com_x = nullptr;
-    state->pyramid_com_y = nullptr;
-    state->pyramid_com_z = nullptr;
-    state->pyramid_capacity = 0;
-
-    const std::size_t bytes = sizeof(double) * pyramid_cells;
-    if (cudaMalloc(reinterpret_cast<void**>(&state->pyramid_mass), bytes) != cudaSuccess ||
-        cudaMalloc(reinterpret_cast<void**>(&state->pyramid_com_x), bytes) != cudaSuccess ||
-        cudaMalloc(reinterpret_cast<void**>(&state->pyramid_com_y), bytes) != cudaSuccess ||
-        cudaMalloc(reinterpret_cast<void**>(&state->pyramid_com_z), bytes) != cudaSuccess) {
-      fill_error(error_buffer, error_buffer_len, "cudaMalloc for cell pyramid failed");
-      return 1;
-    }
-    state->pyramid_capacity = pyramid_cells;
-  }
-
-  const std::size_t moments_needed = short_cell_count + pyramid_cells;
-  if (moments_needed > state->moments_f4_capacity) {
-    cudaFree(state->cell_moments_f4);
-    state->cell_moments_f4 = nullptr;
-    state->moments_f4_capacity = 0;
-
-    if (cudaMalloc(reinterpret_cast<void**>(&state->cell_moments_f4),
-                   sizeof(float4) * moments_needed) != cudaSuccess) {
-      fill_error(error_buffer, error_buffer_len, "cudaMalloc for packed moments failed");
-      return 1;
-    }
-    state->moments_f4_capacity = moments_needed;
-  }
-
-  return 0;
-}
 
 std::uint32_t estimate_substeps_for_step(DeviceState* state,
                                          const double dt_myr,
@@ -1324,24 +977,13 @@ std::uint32_t estimate_substeps_for_step(DeviceState* state,
     if (accel_status != cudaSuccess) {
       fill_cuda_error(
           error_buffer, error_buffer_len, "max acceleration download failed", accel_status);
-      return std::max(1u, state->max_substeps);
+      return 0;
     }
     const double min_global_cell = std::max(
         1.0e-4, std::min(state->cell_size[0], std::min(state->cell_size[1], state->cell_size[2])));
-    double integration_scale = min_global_cell;
-    if (state->short_cell_count > 0) {
-      const double min_short_cell =
-          std::max(1.0e-4,
-                   std::min(state->short_cell_size[0],
-                            std::min(state->short_cell_size[1], state->short_cell_size[2])));
-      // The near-field correction varies on a much smaller scale than the global PM mesh.
-      // Keep substeps small enough that the fastest particles traverse at most about
-      // half a short-range cell per kick, otherwise dense regions heat numerically. The
-      // floor stops sub-kpc cells from exploding the substep count; below that scale the
-      // per-particle softening dominates anyway.
-      integration_scale =
-          std::min(integration_scale, std::max(0.5 * min_short_cell, 0.25));
-    }
+    // The adaptive tree has no fixed cell size. Retain the previous dense
+    // near-field displacement scale rather than tying dt to the coarse PM mesh.
+    double integration_scale = std::min(min_global_cell, 0.25);
     const double allowed_displacement =
         state->cfl_safety_factor * std::max(1.0e-4, integration_scale);
     const double max_accel_kpc_per_myr2 =
@@ -1357,8 +999,19 @@ std::uint32_t estimate_substeps_for_step(DeviceState* state,
         (max_speed_kms + pending_speed_kms) * dt_myr * kKpcPerKmPerMyr +
         0.5 * max_accel_kpc_per_myr2 * dt_myr * dt_myr;
     const double raw_substeps = predicted_displacement / std::max(allowed_displacement, 1.0e-6);
+    const ParticleTimestepAccessor timestep{state->particles, state->accel_mag,
+        state->smoothing_h, state->gas_accel, state->cfl_safety_factor};
+    const double particle_limit = thrust::transform_reduce(thrust::cuda::par.on(state->compute_stream),
+        thrust::counting_iterator<std::uint64_t>(0), thrust::counting_iterator<std::uint64_t>(state->particle_count),
+        timestep, std::numeric_limits<double>::infinity(), thrust::minimum<double>());
+    const double required = std::max(raw_substeps, dt_myr / particle_limit);
+    if (std::isnan(required) || required < 0.0) {
+      fill_error(error_buffer, error_buffer_len, "invalid particle timestep criterion"); return 0;
+    }
+    const auto required_substeps = static_cast<std::uint32_t>(std::clamp(std::ceil(required), 1.0,
+        static_cast<double>(std::numeric_limits<std::uint32_t>::max())));
     std::uint32_t substeps = static_cast<std::uint32_t>(
-        std::clamp(std::ceil(raw_substeps), 1.0, static_cast<double>(std::max(1u, state->max_substeps))));
+        std::clamp(std::ceil(required), 1.0, static_cast<double>(std::max(1u, state->max_substeps))));
 
     // The two-tier block-step scheme needs an even substep count so the slow
     // bin's kicks land on substep boundaries.
@@ -1377,17 +1030,26 @@ std::uint32_t estimate_substeps_for_step(DeviceState* state,
           state->particle_count,
           slow_dt_myr,
           allowed_displacement,
+          timestep,
           state->time_bins);
       const cudaError_t bin_status = cudaGetLastError();
       if (bin_status != cudaSuccess) {
         fill_cuda_error(error_buffer, error_buffer_len, "time bin kernel failed", bin_status);
-        return std::max(1u, state->max_substeps);
+        return 0;
       }
+    }
+    state->required_substeps = std::max(state->required_substeps, required_substeps);
+    state->selected_substeps = std::max(state->selected_substeps, substeps);
+    if (required_substeps > substeps) {
+      if (state->timestep_limited_steps == 0)
+        std::fprintf(stderr, "CUDA timestep accuracy warning: required %u substeps, selected %u (configured maximum %u); reduce base_timestep_myr or raise max_substeps.\n",
+            required_substeps, substeps, state->max_substeps);
+      ++state->timestep_limited_steps;
     }
     return std::max(1u, substeps);
   } catch (const std::exception& error) {
     fill_error(error_buffer, error_buffer_len, error.what());
-    return std::max(1u, state->max_substeps);
+    return 0;
   }
 }
 
@@ -1408,13 +1070,14 @@ __device__ __forceinline__ double softened_inv_r3(const double dx,
 }
 
 // erfc(x) + (2/sqrt(pi)) * x * exp(-x^2): the Gaussian-split short-range
-// force factor evaluated directly in fp32. On this latency-bound kernel the
-// ALUs sit mostly idle, so ~30 flops beat a dependent global LUT load.
+// force factor evaluated directly in fp32. Keep this analytic reference when
+// evaluating any future table/polynomial alternative against force gates.
 __device__ __forceinline__ float treepm_short_range_force_factor_analytic_f(
     const float r2, const float half_inv_split) {
   const float x = sqrtf(r2) * half_inv_split;
   return erfcf(x) + 1.1283791671f * x * __expf(-x * x);
 }
+
 
 __device__ __forceinline__ void add_point_mass_acceleration(double& ax,
                                                             double& ay,
@@ -1464,9 +1127,9 @@ __device__ __forceinline__ void add_smbh_1pn_acceleration(double& ax,
   const double coeff = gm / (kSpeedOfLightKms * kSpeedOfLightKms * r * r * r);
   const double radial_scale = 4.0 * gm / r - v2;
 
-  ax += coeff * (-radial_scale * rx + 4.0 * rv * vx);
-  ay += coeff * (-radial_scale * ry + 4.0 * rv * vy);
-  az += coeff * (-radial_scale * rz + 4.0 * rv * vz);
+  ax += coeff * (radial_scale * rx + 4.0 * rv * vx);
+  ay += coeff * (radial_scale * ry + 4.0 * rv * vy);
+  az += coeff * (radial_scale * rz + 4.0 * rv * vz);
 }
 
 __device__ __forceinline__ void sample_grid_trilinear_vector(const cufftReal* grid_x,
@@ -1626,323 +1289,6 @@ __host__ __device__ __forceinline__ int short_cell_linear_index(const int ix,
   return (ix * ny + iy) * nz + iz;
 }
 
-__global__ void compute_short_range_cells(const SimCudaParticle* particles,
-                                          const int* source_particle_indices,
-                                          const std::uint32_t source_particle_count,
-                                          int* sorted_cell_ids,
-                                          int* sorted_particle_indices,
-                                          double* cell_mass,
-                                          double* cell_com_x,
-                                          double* cell_com_y,
-                                          double* cell_com_z,
-                                          double* octant_mass,
-                                          double* octant_com_x,
-                                          double* octant_com_y,
-                                          double* octant_com_z,
-                                          const int nx,
-                                          const int ny,
-                                          const int nz,
-                                          const double origin_x,
-                                          const double origin_y,
-                                          const double origin_z,
-                                          const double cell_x,
-                                          const double cell_y,
-                                          const double cell_z) {
-  const std::uint64_t index =
-      static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (index >= source_particle_count) {
-    return;
-  }
-
-  const int particle_index = source_particle_indices[index];
-  const SimCudaParticle& particle = particles[particle_index];
-  const double gx = (particle.position_kpc[0] - origin_x) / cell_x;
-  const double gy = (particle.position_kpc[1] - origin_y) / cell_y;
-  const double gz = (particle.position_kpc[2] - origin_z) / cell_z;
-  // Sources outside the (baryon-tight) short-range box are long-range only:
-  // park them in the overflow slot past the last real cell so the sort keeps
-  // them out of every geometric neighborhood.
-  if (gx < 0.0 || gy < 0.0 || gz < 0.0 ||
-      gx >= static_cast<double>(nx) ||
-      gy >= static_cast<double>(ny) ||
-      gz >= static_cast<double>(nz)) {
-    sorted_cell_ids[index] = nx * ny * nz;
-    sorted_particle_indices[index] = particle_index;
-    return;
-  }
-  const int ix = min(static_cast<int>(floor(gx)), nx - 1);
-  const int iy = min(static_cast<int>(floor(gy)), ny - 1);
-  const int iz = min(static_cast<int>(floor(gz)), nz - 1);
-
-  const int cell_id = short_cell_linear_index(ix, iy, iz, ny, nz);
-  sorted_cell_ids[index] = cell_id;
-  sorted_particle_indices[index] = particle_index;
-  atomicAdd(&cell_mass[cell_id], particle.mass_msun);
-  atomicAdd(&cell_com_x[cell_id], particle.mass_msun * particle.position_kpc[0]);
-  atomicAdd(&cell_com_y[cell_id], particle.mass_msun * particle.position_kpc[1]);
-  atomicAdd(&cell_com_z[cell_id], particle.mass_msun * particle.position_kpc[2]);
-
-  const double center_x = origin_x + (static_cast<double>(ix) + 0.5) * cell_x;
-  const double center_y = origin_y + (static_cast<double>(iy) + 0.5) * cell_y;
-  const double center_z = origin_z + (static_cast<double>(iz) + 0.5) * cell_z;
-  const int octant = (particle.position_kpc[0] >= center_x ? 1 : 0) |
-                     (particle.position_kpc[1] >= center_y ? 2 : 0) |
-                     (particle.position_kpc[2] >= center_z ? 4 : 0);
-  const std::size_t slot =
-      static_cast<std::size_t>(cell_id) * 8u + static_cast<std::size_t>(octant);
-  atomicAdd(&octant_mass[slot], particle.mass_msun);
-  atomicAdd(&octant_com_x[slot], particle.mass_msun * particle.position_kpc[0]);
-  atomicAdd(&octant_com_y[slot], particle.mass_msun * particle.position_kpc[1]);
-  atomicAdd(&octant_com_z[slot], particle.mass_msun * particle.position_kpc[2]);
-}
-
-__global__ void build_short_range_cell_ranges(const int* sorted_cell_ids,
-                                              const std::uint64_t particle_count,
-                                              const int cell_count,
-                                              int* cell_start,
-                                              int* cell_end) {
-  const std::uint64_t index =
-      static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (index >= particle_count) {
-    return;
-  }
-
-  const int cell_id = sorted_cell_ids[index];
-  if (cell_id < 0 || cell_id >= cell_count) {
-    return;
-  }
-  if (index == 0 || sorted_cell_ids[index - 1] != cell_id) {
-    cell_start[cell_id] = static_cast<int>(index);
-  }
-  if (index + 1 == particle_count || sorted_cell_ids[index + 1] != cell_id) {
-    cell_end[cell_id] = static_cast<int>(index + 1);
-  }
-}
-
-__global__ void compute_short_neighborhood_occupancy(const int* __restrict__ cell_start,
-                                                     const int* __restrict__ cell_end,
-                                                     const int nx,
-                                                     const int ny,
-                                                     const int nz,
-                                                     int* __restrict__ occupancy) {
-  const std::size_t cell_index =
-      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const std::size_t cell_count =
-      static_cast<std::size_t>(nx) * static_cast<std::size_t>(ny) * static_cast<std::size_t>(nz);
-  if (cell_index >= cell_count) {
-    return;
-  }
-
-  const int iz = static_cast<int>(cell_index % static_cast<std::size_t>(nz));
-  const std::size_t xy = cell_index / static_cast<std::size_t>(nz);
-  const int iy = static_cast<int>(xy % static_cast<std::size_t>(ny));
-  const int ix = static_cast<int>(xy / static_cast<std::size_t>(ny));
-  int total = 0;
-  for (int cx = max(0, ix - 1); cx <= min(nx - 1, ix + 1); ++cx) {
-    for (int cy = max(0, iy - 1); cy <= min(ny - 1, iy + 1); ++cy) {
-      for (int cz = max(0, iz - 1); cz <= min(nz - 1, iz + 1); ++cz) {
-        const int neighbor = short_cell_linear_index(cx, cy, cz, ny, nz);
-        const int start = cell_start[neighbor];
-        if (start >= 0) {
-          total += cell_end[neighbor] - start;
-        }
-      }
-    }
-  }
-  occupancy[cell_index] = total;
-}
-
-__global__ void normalize_short_range_cell_moments(const std::size_t cell_count,
-                                                   double* cell_mass,
-                                                   double* cell_com_x,
-                                                   double* cell_com_y,
-                                                   double* cell_com_z) {
-  const std::size_t cell_index =
-      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (cell_index >= cell_count) {
-    return;
-  }
-
-  const double mass = cell_mass[cell_index];
-
-  if (mass > 0.0) {
-    cell_com_x[cell_index] /= mass;
-    cell_com_y[cell_index] /= mass;
-    cell_com_z[cell_index] /= mass;
-  } else {
-    cell_com_x[cell_index] = 0.0;
-    cell_com_y[cell_index] = 0.0;
-    cell_com_z[cell_index] = 0.0;
-  }
-}
-
-// Builds one pyramid level from the next-finer level: each coarse cell is the
-// mass-weighted merge of its (up to) 8 children. Inputs and outputs are
-// normalized (mass, com) pairs.
-__global__ void coarsen_cell_moments(const double* __restrict__ fine_mass,
-                                     const double* __restrict__ fine_com_x,
-                                     const double* __restrict__ fine_com_y,
-                                     const double* __restrict__ fine_com_z,
-                                     const int fine_nx,
-                                     const int fine_ny,
-                                     const int fine_nz,
-                                     double* __restrict__ coarse_mass,
-                                     double* __restrict__ coarse_com_x,
-                                     double* __restrict__ coarse_com_y,
-                                     double* __restrict__ coarse_com_z,
-                                     const int coarse_nx,
-                                     const int coarse_ny,
-                                     const int coarse_nz) {
-  const std::size_t index =
-      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const std::size_t coarse_count = static_cast<std::size_t>(coarse_nx) *
-                                   static_cast<std::size_t>(coarse_ny) *
-                                   static_cast<std::size_t>(coarse_nz);
-  if (index >= coarse_count) {
-    return;
-  }
-
-  const int cz = static_cast<int>(index % static_cast<std::size_t>(coarse_nz));
-  const std::size_t xy = index / static_cast<std::size_t>(coarse_nz);
-  const int cy = static_cast<int>(xy % static_cast<std::size_t>(coarse_ny));
-  const int cx = static_cast<int>(xy / static_cast<std::size_t>(coarse_ny));
-
-  double mass = 0.0;
-  double sum_x = 0.0;
-  double sum_y = 0.0;
-  double sum_z = 0.0;
-  const int fx1 = min(2 * cx + 1, fine_nx - 1);
-  const int fy1 = min(2 * cy + 1, fine_ny - 1);
-  const int fz1 = min(2 * cz + 1, fine_nz - 1);
-  for (int fx = 2 * cx; fx <= fx1; ++fx) {
-    for (int fy = 2 * cy; fy <= fy1; ++fy) {
-      for (int fz = 2 * cz; fz <= fz1; ++fz) {
-        const int fine_index = short_cell_linear_index(fx, fy, fz, fine_ny, fine_nz);
-        const double child_mass = fine_mass[fine_index];
-        if (!(child_mass > 0.0)) {
-          continue;
-        }
-        mass += child_mass;
-        sum_x += child_mass * fine_com_x[fine_index];
-        sum_y += child_mass * fine_com_y[fine_index];
-        sum_z += child_mass * fine_com_z[fine_index];
-      }
-    }
-  }
-
-  coarse_mass[index] = mass;
-  if (mass > 0.0) {
-    coarse_com_x[index] = sum_x / mass;
-    coarse_com_y[index] = sum_y / mass;
-    coarse_com_z[index] = sum_z / mass;
-  } else {
-    coarse_com_x[index] = 0.0;
-    coarse_com_y[index] = 0.0;
-    coarse_com_z[index] = 0.0;
-  }
-}
-
-// Packs normalized (mass, com) moments into origin-relative float4 records.
-__global__ void pack_cell_moments_f4(const double* __restrict__ mass,
-                                     const double* __restrict__ com_x,
-                                     const double* __restrict__ com_y,
-                                     const double* __restrict__ com_z,
-                                     const std::size_t count,
-                                     const double origin_x,
-                                     const double origin_y,
-                                     const double origin_z,
-                                     float4* __restrict__ out) {
-  const std::size_t index =
-      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (index >= count) {
-    return;
-  }
-  const double cell_mass = mass[index];
-  if (cell_mass > 0.0) {
-    out[index] = make_float4(static_cast<float>(com_x[index] - origin_x),
-                             static_cast<float>(com_y[index] - origin_y),
-                             static_cast<float>(com_z[index] - origin_z),
-                             static_cast<float>(cell_mass));
-  } else {
-    out[index] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-  }
-}
-
-// Same packing for the octant tables, whose inputs are raw mass-weighted sums.
-__global__ void pack_octant_moments_f4(const double* __restrict__ octant_mass,
-                                       const double* __restrict__ octant_sum_x,
-                                       const double* __restrict__ octant_sum_y,
-                                       const double* __restrict__ octant_sum_z,
-                                       const std::size_t count,
-                                       const double origin_x,
-                                       const double origin_y,
-                                       const double origin_z,
-                                       float4* __restrict__ out) {
-  const std::size_t index =
-      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (index >= count) {
-    return;
-  }
-  const double mass = octant_mass[index];
-  if (mass > 0.0) {
-    out[index] = make_float4(static_cast<float>(octant_sum_x[index] / mass - origin_x),
-                             static_cast<float>(octant_sum_y[index] / mass - origin_y),
-                             static_cast<float>(octant_sum_z[index] / mass - origin_z),
-                             static_cast<float>(mass));
-  } else {
-    out[index] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-  }
-}
-
-// Gathers the cell-sorted sources into packed (cell-relative position, mass)
-// records so direct-sum loops stream one coalesced float4 per source.
-__global__ void gather_sorted_sources(const SimCudaParticle* __restrict__ particles,
-                                      const int* __restrict__ sorted_particle_indices,
-                                      const int* __restrict__ sorted_cell_ids,
-                                      const std::uint32_t source_count,
-                                      const int nx,
-                                      const int ny,
-                                      const int nz,
-                                      const double origin_x,
-                                      const double origin_y,
-                                      const double origin_z,
-                                      const double cell_x,
-                                      const double cell_y,
-                                      const double cell_z,
-                                      float4* __restrict__ out_posm,
-                                      float* __restrict__ out_softening) {
-  const std::uint32_t slot = blockIdx.x * blockDim.x + threadIdx.x;
-  if (slot >= source_count) {
-    return;
-  }
-  const int cell_id = sorted_cell_ids[slot];
-  if (cell_id >= nx * ny * nz) {
-    // Out-of-box overflow slot: never scanned by any geometric neighborhood.
-    out_posm[slot] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    out_softening[slot] = 0.0f;
-    return;
-  }
-  const int cell_plane = ny * nz;
-  const int ix = cell_id / cell_plane;
-  const int rem = cell_id - ix * cell_plane;
-  const int iy = rem / nz;
-  const int iz = rem - iy * nz;
-  const double center_x = origin_x + (static_cast<double>(ix) + 0.5) * cell_x;
-  const double center_y = origin_y + (static_cast<double>(iy) + 0.5) * cell_y;
-  const double center_z = origin_z + (static_cast<double>(iz) + 0.5) * cell_z;
-
-  const int particle_index = sorted_particle_indices[slot];
-  const SimCudaParticle particle = particles[particle_index];
-  out_posm[slot] = make_float4(static_cast<float>(particle.position_kpc[0] - center_x),
-                               static_cast<float>(particle.position_kpc[1] - center_y),
-                               static_cast<float>(particle.position_kpc[2] - center_z),
-                               static_cast<float>(particle.mass_msun));
-  out_softening[slot] = static_cast<float>(particle.softening_kpc);
-}
-
-// The traversal order used by the kick: cell-sorted sources first, then the
-// small non-source tail. Compacting the particle array into this order keeps
-// warp-neighboring particles adjacent in memory.
 __device__ __forceinline__ int traversal_particle_index(
     const int* __restrict__ sorted_particle_indices,
     const std::uint32_t source_count,
@@ -1958,6 +1304,7 @@ __global__ void gather_particles_traversal_order(const SimCudaParticle* __restri
                                                  const float* __restrict__ accel_in,
                                                  const float* __restrict__ smoothing_in,
                                                  const float* __restrict__ birth_in,
+                                                 const std::uint64_t* __restrict__ ids_in,
                                                  const int* __restrict__ sorted_particle_indices,
                                                  const std::uint32_t source_count,
                                                  const int* __restrict__ non_source_indices,
@@ -1967,6 +1314,7 @@ __global__ void gather_particles_traversal_order(const SimCudaParticle* __restri
                                                  float* __restrict__ accel_out,
                                                  float* __restrict__ smoothing_out,
                                                  float* __restrict__ birth_out,
+                                                 std::uint64_t* __restrict__ ids_out,
                                                  int* __restrict__ inverse_index) {
   const std::uint64_t slot =
       static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -1980,6 +1328,7 @@ __global__ void gather_particles_traversal_order(const SimCudaParticle* __restri
   accel_out[slot] = accel_in[old_index];
   smoothing_out[slot] = smoothing_in[old_index];
   birth_out[slot] = birth_in[old_index];
+  ids_out[slot] = ids_in[old_index];
   inverse_index[old_index] = static_cast<int>(slot);
 }
 
@@ -2005,6 +1354,23 @@ __global__ void fill_iota(int* __restrict__ out,
   }
   out[i] = offset + static_cast<int>(i);
 }
+
+__global__ void initialize_particle_ids(std::uint64_t* ids, const std::uint64_t count) {
+  const std::uint64_t i = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < count) ids[i] = i;
+}
+
+// Every kick reads one immutable velocity epoch, including when SMBHs land
+// in different blocks. Updating particles in place must not race these reads.
+__global__ void gather_smbh_sources(const SimCudaParticle* particles,
+                                  const int* indices,
+                                  const std::uint32_t count,
+                                  SimCudaParticle* sources) {
+  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < count) sources[i] = particles[indices[i]];
+}
+
+#include "gravity_tree.cuh"
 
 // Real-space free-space (isolated) Green's function on the mesh, using the
 // minimum-image displacement. As long as every source-target pair is within
@@ -2183,32 +1549,25 @@ __global__ void __launch_bounds__(256, 3) kick_particles_global(
                                       const int* __restrict__ sorted_particle_indices,
                                       const int* __restrict__ non_source_indices,
                                       const std::uint32_t source_count,
-                                      const int* __restrict__ short_cell_start,
-                                      const int* __restrict__ short_cell_end,
-                                      const int* __restrict__ short_neighborhood_occupancy,
                                       const float4* __restrict__ sorted_source_posm,
                                       const float* __restrict__ sorted_source_softening,
-                                      const float4* __restrict__ octant_moments,
-                                      const PyramidDeviceView pyramid,
-                                      const int short_nx,
-                                      const int short_ny,
-                                      const int short_nz,
-                                      const double short_origin_x,
-                                      const double short_origin_y,
-                                      const double short_origin_z,
-                                      const double short_cell_x,
-                                      const double short_cell_y,
-                                      const double short_cell_z,
                                       const double short_cutoff_kpc,
                                       const double short_pm_softening_kpc,
-                                      const double max_softening_kpc,
-                                      const int direct_neighborhood_threshold,
+                                      const double opening_angle,
                                       const int short_range_target_baryons_only,
                                       const int* __restrict__ galaxy_smbh_indices,
+                                      const GravityTreeNode* __restrict__ gravity_nodes,
+                                      const double3* __restrict__ gravity_leaf_centers,
+                                      const std::uint32_t gravity_leaf_base,
+                                      const double3 gravity_origin,
+                                      const bool coherent_tree,
+                                      unsigned long long* interaction_stats,
+                                      const SimCudaParticle* __restrict__ smbh_sources,
                                       const std::uint32_t galaxy_count,
                                       const double grav_const,
                                       const int enable_smbh_post_newtonian,
                                       double* __restrict__ max_accel_sq,
+                                      const int evaluate_only,
                                       const double dt_myr,
                                       const double dt_slow_myr,
                                       const double pending_dt_myr,
@@ -2223,8 +1582,8 @@ __global__ void __launch_bounds__(256, 3) kick_particles_global(
     return;
   }
 
-  // Threads walk targets in cell-sorted order so a warp shares its
-  // interaction-list cells (and therefore its moment loads); the leftover
+  // Threads walk targets in Morton order. The coherent mode opens a node
+  // whenever any active target needs it, sharing traversal and node loads; leftover
   // non-source particles (SMBHs, filtered components) ride at the tail.
   std::uint64_t index = thread_slot;
   int self_slot = -1;
@@ -2245,7 +1604,7 @@ __global__ void __launch_bounds__(256, 3) kick_particles_global(
   const double particle_dt_myr =
       (time_bins[index] != 0 ? dt_slow_myr : dt_myr) +
       (previous_time_bins[index] != 0 ? pending_slow_dt_myr : pending_dt_myr);
-  if (particle_dt_myr == 0.0) {
+  if (particle_dt_myr == 0.0 && evaluate_only == 0) {
     return;
   }
 
@@ -2284,222 +1643,27 @@ __global__ void __launch_bounds__(256, 3) kick_particles_global(
   // The force grid is already fully normalized: the density FFT and the
   // Green's-function FFT normalizations are both applied in the spectrum pass.
 
-  // Short-range TreePM correction, only inside the (baryon-tight) short box;
-  // outside it the PM force is the whole story.
-  const double target_gx = (particle_pos_x - short_origin_x) / short_cell_x;
-  const double target_gy = (particle_pos_y - short_origin_y) / short_cell_y;
-  const double target_gz = (particle_pos_z - short_origin_z) / short_cell_z;
-  const bool inside_short_box =
-      target_gx >= 0.0 && target_gy >= 0.0 && target_gz >= 0.0 &&
-      target_gx < static_cast<double>(short_nx) &&
-      target_gy < static_cast<double>(short_ny) &&
-      target_gz < static_cast<double>(short_nz);
-  const bool wants_short_range = pyramid.level_count > 0 && inside_short_box &&
-      !(short_range_target_baryons_only != 0 && particle_component == 0u);
-  if (wants_short_range) {
-    const int fine_ix = min(static_cast<int>(floor(target_gx)), short_nx - 1);
-    const int fine_iy = min(static_cast<int>(floor(target_gy)), short_ny - 1);
-    const int fine_iz = min(static_cast<int>(floor(target_gz)), short_nz - 1);
-
-    const int nbr_x0 = max(0, fine_ix - 1);
-    const int nbr_x1 = min(short_nx - 1, fine_ix + 1);
-    const int nbr_y0 = max(0, fine_iy - 1);
-    const int nbr_y1 = min(short_ny - 1, fine_iy + 1);
-    const int nbr_z0 = max(0, fine_iz - 1);
-    const int nbr_z1 = min(short_nz - 1, fine_iz + 1);
-
-    const int own_cell = short_cell_linear_index(fine_ix, fine_iy, fine_iz, short_ny, short_nz);
-    // Region(0): the 3x3x3 fine-cell neighborhood. Its occupancy is cached once
-    // per force-structure build instead of serially re-scanned by every target.
-    const bool sparse_neighborhood =
-        short_neighborhood_occupancy[own_cell] <= direct_neighborhood_threshold;
-
-    const float cutoff_sq_f = static_cast<float>(short_cutoff_sq);
-    const float grav_f = static_cast<float>(grav_const);
-    const float half_inv_split_f = short_pm_softening_kpc > 0.0
-        ? static_cast<float>(0.5 / short_pm_softening_kpc)
-        : 0.0f;
-    const float particle_softening_f = static_cast<float>(particle_softening);
-    float fax = 0.0f;
-    float fay = 0.0f;
-    float faz = 0.0f;
-
-    // Direct pairs in cell-relative single precision: the target coordinate is
-    // re-expressed against each scanned cell's center (exact fp64 subtraction,
-    // then cast), so pair deltas carry ~1e-7 kpc error against softenings of
-    // 0.02+ kpc while streaming one float4 per source.
-    for (int cx = nbr_x0; cx <= nbr_x1; ++cx) {
-      for (int cy = nbr_y0; cy <= nbr_y1; ++cy) {
-        for (int cz = nbr_z0; cz <= nbr_z1; ++cz) {
-          const int cell = short_cell_linear_index(cx, cy, cz, short_ny, short_nz);
-          if (!sparse_neighborhood && cell != own_cell) {
-            continue;
-          }
-          const int start = short_cell_start[cell];
-          if (start < 0) {
-            continue;
-          }
-          const int end = short_cell_end[cell];
-          const float tx = static_cast<float>(
-              particle_pos_x - (short_origin_x + (static_cast<double>(cx) + 0.5) * short_cell_x));
-          const float ty = static_cast<float>(
-              particle_pos_y - (short_origin_y + (static_cast<double>(cy) + 0.5) * short_cell_y));
-          const float tz = static_cast<float>(
-              particle_pos_z - (short_origin_z + (static_cast<double>(cz) + 0.5) * short_cell_z));
-          // Predicated rather than branched: the unconditional math keeps the
-          // loop software-pipelined instead of stalling on divergent skips.
-          for (int slot = start; slot < end; ++slot) {
-            const float4 source = sorted_source_posm[slot];
-            const float dx = source.x - tx;
-            const float dy = source.y - ty;
-            const float dz = source.z - tz;
-            const float r2 = dx * dx + dy * dy + dz * dz;
-            const bool interacts =
-                slot != self_slot && r2 > 1.0e-10f && r2 <= cutoff_sq_f;
-            const float short_softening =
-                fmaxf(particle_softening_f, sorted_source_softening[slot]);
-            const float inv_r = rsqrtf(r2 + short_softening * short_softening);
-            const float correction_scale = interacts
-                ? grav_f * source.w * inv_r * inv_r * inv_r *
-                      treepm_short_range_force_factor_analytic_f(r2, half_inv_split_f)
-                : 0.0f;
-            fax += correction_scale * dx;
-            fay += correction_scale * dy;
-            faz += correction_scale * dz;
-          }
-        }
-      }
+  // Global short-range correction: every massive component participates,
+  // including close pairs in the outer halo. Leaf direct work is bounded.
+  if (source_count > 0 && gravity_nodes != nullptr &&
+      !(short_range_target_baryons_only != 0 && particle_component == 0u)) {
+    std::uint32_t visits = 0, pairs = 0, accepted = 0;
+    const float3 correction = sample_gravity_tree(
+        gravity_nodes, gravity_leaf_centers, gravity_leaf_base,
+        sorted_source_posm, sorted_source_softening, source_count, self_slot,
+        make_double3(particle_pos_x, particle_pos_y, particle_pos_z), gravity_origin,
+        static_cast<float>(particle_softening),
+        static_cast<float>(particle.mass_msun),
+        static_cast<float>(grav_const), static_cast<float>(opening_angle * opening_angle),
+        static_cast<float>(0.5 / short_pm_softening_kpc), static_cast<float>(short_cutoff_sq),
+        coherent_tree, interaction_stats != nullptr, visits, pairs, accepted);
+    ax += correction.x; ay += correction.y; az += correction.z;
+    if (interaction_stats != nullptr) {
+      atomicAdd(&interaction_stats[4 * particle_component], 1ULL);
+      atomicAdd(&interaction_stats[4 * particle_component + 1], static_cast<unsigned long long>(visits));
+      atomicAdd(&interaction_stats[4 * particle_component + 2], static_cast<unsigned long long>(pairs));
+      atomicAdd(&interaction_stats[4 * particle_component + 3], static_cast<unsigned long long>(accepted));
     }
-
-    // Monopole paths use coordinates relative to the short box origin
-    // (~1e-4 kpc float error against evaluation distances of at least a cell).
-    const float pxf = static_cast<float>(particle_pos_x - short_origin_x);
-    const float pyf = static_cast<float>(particle_pos_y - short_origin_y);
-    const float pzf = static_cast<float>(particle_pos_z - short_origin_z);
-
-    if (!sparse_neighborhood) {
-      // Just enough softening to keep a near-coincident neighbor-octant COM
-      // from producing a huge kick; anything larger systematically suppresses
-      // close forces in dense regions.
-      const float octant_eps = static_cast<float>(fmax(
-          particle_softening, 0.125 * fmax(short_cell_x, fmax(short_cell_y, short_cell_z))));
-      const float octant_eps_sq = octant_eps * octant_eps;
-      for (int cx = nbr_x0; cx <= nbr_x1; ++cx) {
-        for (int cy = nbr_y0; cy <= nbr_y1; ++cy) {
-          for (int cz = nbr_z0; cz <= nbr_z1; ++cz) {
-            const int cell = short_cell_linear_index(cx, cy, cz, short_ny, short_nz);
-            if (cell == own_cell) {
-              continue;
-            }
-            const std::size_t cell_base = static_cast<std::size_t>(cell) * 8u;
-            for (int octant = 0; octant < 8; ++octant) {
-              const float4 moment = octant_moments[cell_base + static_cast<std::size_t>(octant)];
-              const float dx = moment.x - pxf;
-              const float dy = moment.y - pyf;
-              const float dz = moment.z - pzf;
-              const float r2 = dx * dx + dy * dy + dz * dz;
-              const bool interacts =
-                  moment.w > 0.0f && r2 > 1.0e-8f && r2 <= cutoff_sq_f;
-              const float inv_r = rsqrtf(r2 + octant_eps_sq);
-              const float scale = interacts
-                  ? grav_f * moment.w * inv_r * inv_r * inv_r *
-                        treepm_short_range_force_factor_analytic_f(r2, half_inv_split_f)
-                  : 0.0f;
-              fax += scale * dx;
-              fay += scale * dy;
-              faz += scale * dz;
-            }
-          }
-        }
-      }
-    }
-
-    // Interaction lists per pyramid level (FMM-style V-lists): at each level
-    // visit the children of the parent cell's neighborhood that are not
-    // themselves neighbors of the particle's cell at that level. Together with
-    // Region(0) above this tiles the grid exactly once out to the cutoff.
-    const float node_eps = static_cast<float>(fmax(particle_softening, max_softening_kpc));
-    const float node_eps_sq = node_eps * node_eps;
-    for (int level = 0; level + 1 < pyramid.level_count; ++level) {
-      const float level_cell_x = static_cast<float>(short_cell_x) * static_cast<float>(1 << level);
-      const float level_cell_y = static_cast<float>(short_cell_y) * static_cast<float>(1 << level);
-      const float level_cell_z = static_cast<float>(short_cell_z) * static_cast<float>(1 << level);
-      const float half_lx = 0.5f * level_cell_x;
-      const float half_ly = 0.5f * level_cell_y;
-      const float half_lz = 0.5f * level_cell_z;
-      const int own_x = fine_ix >> level;
-      const int own_y = fine_iy >> level;
-      const int own_z = fine_iz >> level;
-      const int parent_x = fine_ix >> (level + 1);
-      const int parent_y = fine_iy >> (level + 1);
-      const int parent_z = fine_iz >> (level + 1);
-      const int level_ny = pyramid.ny[level];
-      const int level_nz = pyramid.nz[level];
-      const float4* __restrict__ level_moments = pyramid.moments[level];
-
-      const int vx0 = max(0, 2 * (parent_x - 1));
-      const int vx1 = min(pyramid.nx[level] - 1, 2 * (parent_x + 1) + 1);
-      const int vy0 = max(0, 2 * (parent_y - 1));
-      const int vy1 = min(level_ny - 1, 2 * (parent_y + 1) + 1);
-      const int vz0 = max(0, 2 * (parent_z - 1));
-      const int vz1 = min(level_nz - 1, 2 * (parent_z + 1) + 1);
-
-      for (int cx = vx0; cx <= vx1; ++cx) {
-        const bool near_x = cx >= own_x - 1 && cx <= own_x + 1;
-        const float center_x = (static_cast<float>(cx) + 0.5f) * level_cell_x;
-        const float dx_aabb = fmaxf(fabsf(pxf - center_x) - half_lx, 0.0f);
-        const float dx_aabb_sq = dx_aabb * dx_aabb;
-        if (dx_aabb_sq > cutoff_sq_f) {
-          continue;
-        }
-        for (int cy = vy0; cy <= vy1; ++cy) {
-          const bool near_xy = near_x && cy >= own_y - 1 && cy <= own_y + 1;
-          const float center_y = (static_cast<float>(cy) + 0.5f) * level_cell_y;
-          const float dy_aabb = fmaxf(fabsf(pyf - center_y) - half_ly, 0.0f);
-          const float dxy_aabb_sq = dx_aabb_sq + dy_aabb * dy_aabb;
-          if (dxy_aabb_sq > cutoff_sq_f) {
-            continue;
-          }
-          for (int cz = vz0; cz <= vz1; ++cz) {
-            if (near_xy && cz >= own_z - 1 && cz <= own_z + 1) {
-              continue;
-            }
-            const float center_z = (static_cast<float>(cz) + 0.5f) * level_cell_z;
-            const float dz_aabb = fmaxf(fabsf(pzf - center_z) - half_lz, 0.0f);
-            if (dxy_aabb_sq + dz_aabb * dz_aabb > cutoff_sq_f) {
-              continue;
-            }
-            const float4 moment =
-                level_moments[short_cell_linear_index(cx, cy, cz, level_ny, level_nz)];
-            const float dx = moment.x - pxf;
-            const float dy = moment.y - pyf;
-            const float dz = moment.z - pzf;
-            const float r2 = dx * dx + dy * dy + dz * dz;
-            const bool interacts = moment.w > 0.0f && r2 > 1.0e-8f;
-            const float inv_r = rsqrtf(r2 + node_eps_sq);
-            const float scale = interacts
-                ? grav_f * moment.w * inv_r * inv_r * inv_r *
-                      treepm_short_range_force_factor_analytic_f(r2, half_inv_split_f)
-                : 0.0f;
-            fax += scale * dx;
-            fay += scale * dy;
-            faz += scale * dz;
-          }
-        }
-      }
-
-      // Region(level + 1) already covers the cutoff sphere: deeper levels are
-      // entirely beyond the correction radius.
-      const double coverage = static_cast<double>(1 << (level + 1)) *
-                              fmin(short_cell_x, fmin(short_cell_y, short_cell_z));
-      if (coverage >= short_cutoff_kpc) {
-        break;
-      }
-    }
-
-    ax += static_cast<double>(fax);
-    ay += static_cast<double>(fay);
-    az += static_cast<double>(faz);
   }
 
   for (std::uint32_t galaxy_index = 0; galaxy_index < galaxy_count; ++galaxy_index) {
@@ -2511,7 +1675,7 @@ __global__ void __launch_bounds__(256, 3) kick_particles_global(
       continue;
     }
 
-    const SimCudaParticle source = particles[source_index];
+    const SimCudaParticle source = smbh_sources[galaxy_index];
     const double dx = source.position_kpc[0] - particle_pos_x;
     const double dy = source.position_kpc[1] - particle_pos_y;
     const double dz = source.position_kpc[2] - particle_pos_z;
@@ -2535,6 +1699,7 @@ __global__ void __launch_bounds__(256, 3) kick_particles_global(
     atomic_max_positive_double(max_accel_sq, accel_sq);
   }
   accel_mag_out[index] = static_cast<float>(sqrt(accel_sq));
+  if (evaluate_only != 0) return;
   particle.velocity_kms[0] = particle_vel_x + ax * particle_dt_myr * kKpcPerKmPerMyr;
   particle.velocity_kms[1] = particle_vel_y + ay * particle_dt_myr * kKpcPerKmPerMyr;
   particle.velocity_kms[2] = particle_vel_z + az * particle_dt_myr * kKpcPerKmPerMyr;
@@ -2772,562 +1937,13 @@ int build_force_mesh(DeviceState* state, char* error_buffer, const std::size_t e
   return 0;
 }
 
-// Samples the unfiltered mesh potential at each particle and returns
-// PE ~= 0.5 * sum(m_i * phi(x_i)). SMBH point masses are not mesh sources, so
-// their (negligible) pair energies are undercounted; this is a diagnostic.
-struct PotentialEnergyAccessor {
-  const SimCudaParticle* particles;
-  const cufftReal* potential;
-  int nx;
-  int ny;
-  int nz;
-  double origin_x;
-  double origin_y;
-  double origin_z;
-  double cell_x;
-  double cell_y;
-  double cell_z;
-
-  __device__ double operator()(const std::uint64_t index) const {
-    const SimCudaParticle particle = particles[index];
-    if (!(particle.mass_msun > 0.0)) {
-      return 0.0;
-    }
-
-    const double gx = fmin(
-        fmax((particle.position_kpc[0] - origin_x) / cell_x, 0.0),
-        static_cast<double>(nx) - 1.000001);
-    const double gy = fmin(
-        fmax((particle.position_kpc[1] - origin_y) / cell_y, 0.0),
-        static_cast<double>(ny) - 1.000001);
-    const double gz = fmin(
-        fmax((particle.position_kpc[2] - origin_z) / cell_z, 0.0),
-        static_cast<double>(nz) - 1.000001);
-    const int i0 = static_cast<int>(floor(gx));
-    const int j0 = static_cast<int>(floor(gy));
-    const int k0 = static_cast<int>(floor(gz));
-    const int i1 = min(i0 + 1, nx - 1);
-    const int j1 = min(j0 + 1, ny - 1);
-    const int k1 = min(k0 + 1, nz - 1);
-    const double tx = gx - floor(gx);
-    const double ty = gy - floor(gy);
-    const double tz = gz - floor(gz);
-
-    const double phi =
-        potential[real_grid_index(i0, j0, k0, ny, nz)] * (1.0 - tx) * (1.0 - ty) * (1.0 - tz) +
-        potential[real_grid_index(i0, j0, k1, ny, nz)] * (1.0 - tx) * (1.0 - ty) * tz +
-        potential[real_grid_index(i0, j1, k0, ny, nz)] * (1.0 - tx) * ty * (1.0 - tz) +
-        potential[real_grid_index(i0, j1, k1, ny, nz)] * (1.0 - tx) * ty * tz +
-        potential[real_grid_index(i1, j0, k0, ny, nz)] * tx * (1.0 - ty) * (1.0 - tz) +
-        potential[real_grid_index(i1, j0, k1, ny, nz)] * tx * (1.0 - ty) * tz +
-        potential[real_grid_index(i1, j1, k0, ny, nz)] * tx * ty * (1.0 - tz) +
-        potential[real_grid_index(i1, j1, k1, ny, nz)] * tx * ty * tz;
-    return 0.5 * particle.mass_msun * phi;
-  }
-};
-
-int compute_potential_energy(DeviceState* state,
-                             double* out_potential_energy,
-                             char* error_buffer,
-                             const std::size_t error_buffer_len) {
-  *out_potential_energy = 0.0;
-  if (!state->force_state_valid) {
-    // density_k does not correspond to current positions; skip rather than
-    // paying for an extra deposit + FFT.
-    return 0;
-  }
-
-  const int threads_per_block = 256;
-  const int complex_blocks =
-      static_cast<int>((state->complex_count + threads_per_block - 1) / threads_per_block);
-  // Unfiltered potential: same Green's function, split radius zero.
-  apply_potential_spectrum<<<complex_blocks, threads_per_block, 0, state->compute_stream>>>(
-      state->density_k,
-      state->greens_k,
-      state->force_k,
-      state->nx,
-      state->ny,
-      state->nz,
-      state->nz_complex,
-      state->box_length[0],
-      state->box_length[1],
-      state->box_length[2],
-      state->cell_size[0],
-      state->cell_size[1],
-      state->cell_size[2],
-      0.0,
-      1.0 / static_cast<double>(state->real_count));
-  cudaError_t cuda_status = cudaGetLastError();
-  if (cuda_status != cudaSuccess) {
-    fill_cuda_error(error_buffer, error_buffer_len, "energy spectrum kernel failed", cuda_status);
-    return 1;
-  }
-
-  const cufftResult inverse_status =
-      cufftExecC2R(state->inverse_plan, state->force_k, state->potential_grid);
-  if (inverse_status != CUFFT_SUCCESS) {
-    fill_cufft_error(error_buffer, error_buffer_len, "energy potential FFT failed", inverse_status);
-    return 1;
-  }
-
-  try {
-    PotentialEnergyAccessor accessor{};
-    accessor.particles = state->particles;
-    accessor.potential = state->potential_grid;
-    accessor.nx = state->nx;
-    accessor.ny = state->ny;
-    accessor.nz = state->nz;
-    accessor.origin_x = state->domain_origin[0];
-    accessor.origin_y = state->domain_origin[1];
-    accessor.origin_z = state->domain_origin[2];
-    accessor.cell_x = state->cell_size[0];
-    accessor.cell_y = state->cell_size[1];
-    accessor.cell_z = state->cell_size[2];
-
-    const double raw_sum = thrust::transform_reduce(
-        thrust::cuda::par.on(state->compute_stream),
-        thrust::counting_iterator<std::uint64_t>(0),
-        thrust::counting_iterator<std::uint64_t>(state->particle_count),
-        accessor,
-        0.0,
-        thrust::plus<double>());
-    // The spectrum pass already carries the full convolution normalization.
-    *out_potential_energy = raw_sum;
-  } catch (const std::exception& error) {
-    fill_error(error_buffer, error_buffer_len, error.what());
-    return 1;
-  }
-  return 0;
-}
-
-int build_short_range_structure(DeviceState* state,
-                                char* error_buffer,
-                                const std::size_t error_buffer_len) {
-  if (state->short_cell_count == 0 || state->short_source_particle_count == 0) {
-    return 0;
-  }
-
-  const bool profile_stages = profile_force_stages();
-  auto finish_stage = [&](const char* label, const std::chrono::steady_clock::time_point start) -> int {
-    if (!profile_stages) {
-      return 0;
-    }
-    const cudaError_t sync_status = cudaDeviceSynchronize();
-    if (sync_status != cudaSuccess) {
-      fill_cuda_error(error_buffer, error_buffer_len, label, sync_status);
-      return 1;
-    }
-    flush_profile_stage(label, start, std::chrono::steady_clock::now());
-    return 0;
-  };
-
-  const int threads_per_block = 256;
-  const int particle_blocks =
-      static_cast<int>((state->short_source_particle_count + threads_per_block - 1) / threads_per_block);
-  auto stage_start = std::chrono::steady_clock::now();
-  cudaError_t cuda_status = cudaMemsetAsync(state->short_cell_start,
-                                            0xff,
-                                            sizeof(int) * (state->short_cell_count + 1),
-                                            state->compute_stream);
-  if (cuda_status != cudaSuccess) {
-    fill_cuda_error(error_buffer,
-                    error_buffer_len,
-                    "short-range cell start clear failed",
-                    cuda_status);
-    return 1;
-  }
-  cuda_status = cudaMemsetAsync(state->short_cell_end,
-                                0xff,
-                                sizeof(int) * (state->short_cell_count + 1),
-                                state->compute_stream);
-  if (cuda_status != cudaSuccess) {
-    fill_cuda_error(error_buffer,
-                    error_buffer_len,
-                    "short-range cell end clear failed",
-                    cuda_status);
-    return 1;
-  }
-  cuda_status = cudaMemsetAsync(state->short_cell_mass,
-                                0,
-                                sizeof(double) * state->short_cell_count,
-                                state->compute_stream);
-  if (cuda_status != cudaSuccess) {
-    fill_cuda_error(error_buffer,
-                    error_buffer_len,
-                    "short-range cell mass clear failed",
-                    cuda_status);
-    return 1;
-  }
-  cuda_status = cudaMemsetAsync(state->short_cell_com_x,
-                                0,
-                                sizeof(double) * state->short_cell_count,
-                                state->compute_stream);
-  if (cuda_status != cudaSuccess) {
-    fill_cuda_error(error_buffer,
-                    error_buffer_len,
-                    "short-range cell com_x clear failed",
-                    cuda_status);
-    return 1;
-  }
-  cuda_status = cudaMemsetAsync(state->short_cell_com_y,
-                                0,
-                                sizeof(double) * state->short_cell_count,
-                                state->compute_stream);
-  if (cuda_status != cudaSuccess) {
-    fill_cuda_error(error_buffer,
-                    error_buffer_len,
-                    "short-range cell com_y clear failed",
-                    cuda_status);
-    return 1;
-  }
-  cuda_status = cudaMemsetAsync(state->short_cell_com_z,
-                                0,
-                                sizeof(double) * state->short_cell_count,
-                                state->compute_stream);
-  if (cuda_status != cudaSuccess) {
-    fill_cuda_error(error_buffer,
-                    error_buffer_len,
-                    "short-range cell com_z clear failed",
-                    cuda_status);
-    return 1;
-  }
-  cuda_status = cudaMemsetAsync(state->short_cell_octant_mass,
-                                0,
-                                sizeof(double) * state->short_cell_count * 8u,
-                                state->compute_stream);
-  if (cuda_status != cudaSuccess) {
-    fill_cuda_error(error_buffer,
-                    error_buffer_len,
-                    "short-range octant mass clear failed",
-                    cuda_status);
-    return 1;
-  }
-  cuda_status = cudaMemsetAsync(state->short_cell_octant_com_x,
-                                0,
-                                sizeof(double) * state->short_cell_count * 8u,
-                                state->compute_stream);
-  if (cuda_status != cudaSuccess) {
-    fill_cuda_error(error_buffer,
-                    error_buffer_len,
-                    "short-range octant com_x clear failed",
-                    cuda_status);
-    return 1;
-  }
-  cuda_status = cudaMemsetAsync(state->short_cell_octant_com_y,
-                                0,
-                                sizeof(double) * state->short_cell_count * 8u,
-                                state->compute_stream);
-  if (cuda_status != cudaSuccess) {
-    fill_cuda_error(error_buffer,
-                    error_buffer_len,
-                    "short-range octant com_y clear failed",
-                    cuda_status);
-    return 1;
-  }
-  cuda_status = cudaMemsetAsync(state->short_cell_octant_com_z,
-                                0,
-                                sizeof(double) * state->short_cell_count * 8u,
-                                state->compute_stream);
-  if (cuda_status != cudaSuccess) {
-    fill_cuda_error(error_buffer,
-                    error_buffer_len,
-                    "short-range octant com_z clear failed",
-                    cuda_status);
-    return 1;
-  }
-  if (finish_stage("short_range.clear_buffers", stage_start) != 0) {
-    return 1;
-  }
-
-  stage_start = std::chrono::steady_clock::now();
-  compute_short_range_cells<<<particle_blocks, threads_per_block, 0, state->compute_stream>>>(
-      state->particles,
-      state->short_source_particle_indices,
-      state->short_source_particle_count,
-      state->short_sorted_cell_ids,
-      state->short_sorted_particle_indices,
-      state->short_cell_mass,
-      state->short_cell_com_x,
-      state->short_cell_com_y,
-      state->short_cell_com_z,
-      state->short_cell_octant_mass,
-      state->short_cell_octant_com_x,
-      state->short_cell_octant_com_y,
-      state->short_cell_octant_com_z,
-      state->short_nx,
-      state->short_ny,
-      state->short_nz,
-      state->short_domain_origin[0],
-      state->short_domain_origin[1],
-      state->short_domain_origin[2],
-      state->short_cell_size[0],
-      state->short_cell_size[1],
-      state->short_cell_size[2]);
-  cuda_status = cudaGetLastError();
-  if (cuda_status != cudaSuccess) {
-    fill_cuda_error(error_buffer, error_buffer_len, "short-range cell kernel failed", cuda_status);
-    return 1;
-  }
-  if (finish_stage("short_range.compute_cells", stage_start) != 0) {
-    return 1;
-  }
-
-  try {
-    stage_start = std::chrono::steady_clock::now();
-    thrust::device_ptr<int> key_begin(state->short_sorted_cell_ids);
-    thrust::device_ptr<int> key_end = key_begin + state->short_source_particle_count;
-    thrust::device_ptr<int> value_begin(state->short_sorted_particle_indices);
-    thrust::sort_by_key(
-        thrust::cuda::par.on(state->compute_stream), key_begin, key_end, value_begin);
-    if (finish_stage("short_range.sort_by_cell", stage_start) != 0) {
-      return 1;
-    }
-  } catch (const std::exception& error) {
-    fill_error(error_buffer, error_buffer_len, error.what());
-    return 1;
-  }
-
-  if (!particle_reorder_disabled()) {
-    // Compact the particle array into traversal order. Everything computed so
-    // far (cell ids, moments, octants) is positional and unaffected; only the
-    // index arrays need to follow the permutation.
-    stage_start = std::chrono::steady_clock::now();
-    const int all_particle_blocks =
-        static_cast<int>((state->particle_count + threads_per_block - 1) / threads_per_block);
-    gather_particles_traversal_order<<<all_particle_blocks, threads_per_block, 0, state->compute_stream>>>(
-        state->particles,
-        state->time_bins,
-        state->accel_mag,
-        state->smoothing_h,
-        state->birth_time_myr,
-        state->short_sorted_particle_indices,
-        state->short_source_particle_count,
-        state->non_source_indices,
-        state->particle_count,
-        state->particles_scratch,
-        state->time_bins_scratch,
-        state->accel_mag_scratch,
-        state->smoothing_h_scratch,
-        state->birth_time_scratch,
-        state->inverse_index);
-    cuda_status = cudaGetLastError();
-    if (cuda_status != cudaSuccess) {
-      fill_cuda_error(error_buffer, error_buffer_len, "particle reorder gather failed", cuda_status);
-      return 1;
-    }
-    std::swap(state->particles, state->particles_scratch);
-    std::swap(state->time_bins, state->time_bins_scratch);
-    std::swap(state->accel_mag, state->accel_mag_scratch);
-    std::swap(state->smoothing_h, state->smoothing_h_scratch);
-    std::swap(state->birth_time_myr, state->birth_time_scratch);
-
-    if (state->galaxy_count > 0) {
-      const int smbh_blocks =
-          static_cast<int>((state->galaxy_count + threads_per_block - 1) / threads_per_block);
-      remap_index_array<<<smbh_blocks, threads_per_block, 0, state->compute_stream>>>(
-          state->galaxy_smbh_indices, state->galaxy_count, state->inverse_index);
-    }
-    if (state->preview_visible_particle_count > 0) {
-      const int visible_blocks = static_cast<int>(
-          (state->preview_visible_particle_count + threads_per_block - 1) / threads_per_block);
-      remap_index_array<<<visible_blocks, threads_per_block, 0, state->compute_stream>>>(
-          state->preview_visible_particle_indices,
-          state->preview_visible_particle_count,
-          state->inverse_index);
-    }
-    fill_iota<<<particle_blocks, threads_per_block, 0, state->compute_stream>>>(
-        state->short_sorted_particle_indices, state->short_source_particle_count, 0);
-    fill_iota<<<particle_blocks, threads_per_block, 0, state->compute_stream>>>(
-        state->short_source_particle_indices, state->short_source_particle_count, 0);
-    if (state->non_source_count > 0) {
-      const int non_source_blocks =
-          static_cast<int>((state->non_source_count + threads_per_block - 1) / threads_per_block);
-      fill_iota<<<non_source_blocks, threads_per_block, 0, state->compute_stream>>>(
-          state->non_source_indices,
-          state->non_source_count,
-          static_cast<int>(state->short_source_particle_count));
-    }
-    cuda_status = cudaGetLastError();
-    if (cuda_status != cudaSuccess) {
-      fill_cuda_error(error_buffer, error_buffer_len, "particle reorder remap failed", cuda_status);
-      return 1;
-    }
-    if (finish_stage("short_range.reorder", stage_start) != 0) {
-      return 1;
-    }
-  }
-
-  stage_start = std::chrono::steady_clock::now();
-  build_short_range_cell_ranges<<<particle_blocks, threads_per_block, 0, state->compute_stream>>>(
-      state->short_sorted_cell_ids,
-      state->short_source_particle_count,
-      static_cast<int>(state->short_cell_count),
-      state->short_cell_start,
-      state->short_cell_end);
-  cuda_status = cudaGetLastError();
-  if (cuda_status != cudaSuccess) {
-    fill_cuda_error(error_buffer, error_buffer_len, "short-range range kernel failed", cuda_status);
-    return 1;
-  }
-
-  const int cell_blocks =
-      static_cast<int>((state->short_cell_count + threads_per_block - 1) / threads_per_block);
-  compute_short_neighborhood_occupancy<<<cell_blocks,
-                                         threads_per_block,
-                                         0,
-                                         state->compute_stream>>>(
-      state->short_cell_start,
-      state->short_cell_end,
-      state->short_nx,
-      state->short_ny,
-      state->short_nz,
-      state->short_neighborhood_occupancy);
-  cuda_status = cudaGetLastError();
-  if (cuda_status != cudaSuccess) {
-    fill_cuda_error(
-        error_buffer, error_buffer_len, "short-range occupancy kernel failed", cuda_status);
-    return 1;
-  }
-  normalize_short_range_cell_moments<<<cell_blocks, threads_per_block, 0, state->compute_stream>>>(
-      state->short_cell_count,
-      state->short_cell_mass,
-      state->short_cell_com_x,
-      state->short_cell_com_y,
-      state->short_cell_com_z);
-  cuda_status = cudaGetLastError();
-  if (cuda_status != cudaSuccess) {
-    fill_cuda_error(error_buffer, error_buffer_len, "short-range moments kernel failed", cuda_status);
-    return 1;
-  }
-  if (finish_stage("short_range.build_cell_ranges_and_moments", stage_start) != 0) {
-    return 1;
-  }
-
-  stage_start = std::chrono::steady_clock::now();
-  for (int level = 1; level < state->pyramid_level_count; ++level) {
-    const double* fine_mass;
-    const double* fine_com_x;
-    const double* fine_com_y;
-    const double* fine_com_z;
-    if (level == 1) {
-      fine_mass = state->short_cell_mass;
-      fine_com_x = state->short_cell_com_x;
-      fine_com_y = state->short_cell_com_y;
-      fine_com_z = state->short_cell_com_z;
-    } else {
-      const std::size_t prev_offset = state->pyramid_offset[level - 1];
-      fine_mass = state->pyramid_mass + prev_offset;
-      fine_com_x = state->pyramid_com_x + prev_offset;
-      fine_com_y = state->pyramid_com_y + prev_offset;
-      fine_com_z = state->pyramid_com_z + prev_offset;
-    }
-    const std::size_t offset = state->pyramid_offset[level];
-    const std::size_t level_cells = static_cast<std::size_t>(state->pyramid_nx[level]) *
-                                    static_cast<std::size_t>(state->pyramid_ny[level]) *
-                                    static_cast<std::size_t>(state->pyramid_nz[level]);
-    const int level_blocks =
-        static_cast<int>((level_cells + threads_per_block - 1) / threads_per_block);
-    coarsen_cell_moments<<<level_blocks, threads_per_block, 0, state->compute_stream>>>(
-        fine_mass,
-        fine_com_x,
-        fine_com_y,
-        fine_com_z,
-        state->pyramid_nx[level - 1],
-        state->pyramid_ny[level - 1],
-        state->pyramid_nz[level - 1],
-        state->pyramid_mass + offset,
-        state->pyramid_com_x + offset,
-        state->pyramid_com_y + offset,
-        state->pyramid_com_z + offset,
-        state->pyramid_nx[level],
-        state->pyramid_ny[level],
-        state->pyramid_nz[level]);
-    cuda_status = cudaGetLastError();
-    if (cuda_status != cudaSuccess) {
-      fill_cuda_error(error_buffer, error_buffer_len, "cell pyramid coarsen kernel failed", cuda_status);
-      return 1;
-    }
-  }
-  if (finish_stage("short_range.build_pyramid", stage_start) != 0) {
-    return 1;
-  }
-
-  stage_start = std::chrono::steady_clock::now();
-  {
-    const int cell_pack_blocks =
-        static_cast<int>((state->short_cell_count + threads_per_block - 1) / threads_per_block);
-    pack_cell_moments_f4<<<cell_pack_blocks, threads_per_block, 0, state->compute_stream>>>(
-        state->short_cell_mass,
-        state->short_cell_com_x,
-        state->short_cell_com_y,
-        state->short_cell_com_z,
-        state->short_cell_count,
-        state->short_domain_origin[0],
-        state->short_domain_origin[1],
-        state->short_domain_origin[2],
-        state->cell_moments_f4);
-    if (state->pyramid_total_cells > 0) {
-      const int pyramid_pack_blocks = static_cast<int>(
-          (state->pyramid_total_cells + threads_per_block - 1) / threads_per_block);
-      pack_cell_moments_f4<<<pyramid_pack_blocks, threads_per_block, 0, state->compute_stream>>>(
-          state->pyramid_mass,
-          state->pyramid_com_x,
-          state->pyramid_com_y,
-          state->pyramid_com_z,
-          state->pyramid_total_cells,
-          state->short_domain_origin[0],
-          state->short_domain_origin[1],
-          state->short_domain_origin[2],
-          state->cell_moments_f4 + state->short_cell_count);
-    }
-    const std::size_t octant_count = state->short_cell_count * 8u;
-    const int octant_pack_blocks =
-        static_cast<int>((octant_count + threads_per_block - 1) / threads_per_block);
-    pack_octant_moments_f4<<<octant_pack_blocks, threads_per_block, 0, state->compute_stream>>>(
-        state->short_cell_octant_mass,
-        state->short_cell_octant_com_x,
-        state->short_cell_octant_com_y,
-        state->short_cell_octant_com_z,
-        octant_count,
-        state->short_domain_origin[0],
-        state->short_domain_origin[1],
-        state->short_domain_origin[2],
-        state->octant_moments_f4);
-    gather_sorted_sources<<<particle_blocks, threads_per_block, 0, state->compute_stream>>>(
-        state->particles,
-        state->short_sorted_particle_indices,
-        state->short_sorted_cell_ids,
-        state->short_source_particle_count,
-        state->short_nx,
-        state->short_ny,
-        state->short_nz,
-        state->short_domain_origin[0],
-        state->short_domain_origin[1],
-        state->short_domain_origin[2],
-        state->short_cell_size[0],
-        state->short_cell_size[1],
-        state->short_cell_size[2],
-        state->sorted_source_posm,
-        state->sorted_source_softening);
-    cuda_status = cudaGetLastError();
-    if (cuda_status != cudaSuccess) {
-      fill_cuda_error(error_buffer, error_buffer_len, "moment packing kernels failed", cuda_status);
-      return 1;
-    }
-  }
-  if (finish_stage("short_range.pack_moments", stage_start) != 0) {
-    return 1;
-  }
-
-  return 0;
-}
 
 
 // ---------------------------------------------------------------------------
 // Isothermal SPH: cubic-spline kernel, gather density with rate-limited
 // adaptive smoothing lengths, and symmetric pressure + Monaghan viscosity
-// forces. Gas neighbors come from a dedicated cell grid over the baryon box
-// (cells sized so max(h_i, h_j) always fits the 27-cell neighborhood). With
+// forces. Gas neighbors come from a dedicated gas-only cell grid with
+// support-aware pruning and adaptive neighbor rings. With
 // masses in Msun, distances in kpc, and cs in km/s, accelerations land
 // directly in the kick's (km/s)^2/kpc convention.
 // ---------------------------------------------------------------------------
@@ -3578,6 +2194,8 @@ __global__ void gas_force_kernel(const float4* __restrict__ posh,
   // smoothing lengths, halting collapse at the resolution limit (standard
   // practice in cosmological SPH codes). jeans_floor = (16/pi) * G.
   const float pressure_i = fmaxf(cs2_over_rho_i, jeans_floor * h_i * h_i);
+  const float effective_cs_i = sqrtf(pressure_i * rho_i);
+  float signal_speed = 2.0f * effective_cs_i;
   const float cell_f = static_cast<float>(cell_kpc);
   const int ix = min(nx - 1, max(0, static_cast<int>(floorf(self.x / cell_f))));
   const int iy = min(ny - 1, max(0, static_cast<int>(floorf(self.y / cell_f))));
@@ -3631,6 +2249,9 @@ __global__ void gas_force_kernel(const float4* __restrict__ posh,
           const float dvy = self_vel.y - other_vel.y;
           const float dvz = self_vel.z - other_vel.z;
           const float vr = dvx * dx + dvy * dy + dvz * dz;
+          const float effective_cs_j = sqrtf(fmaxf(cs * cs, jeans_floor * h_j * h_j * rho_j));
+          signal_speed = fmaxf(signal_speed, effective_cs_i + effective_cs_j +
+              3.0f * viscosity_alpha * fmaxf(0.0f, -vr / r));
           if (vr < 0.0f) {
             const float h_bar = 0.5f * (h_i + h_j);
             float mu = h_bar * vr / (r2 + 0.01f * h_bar * h_bar);
@@ -3651,15 +2272,14 @@ __global__ void gas_force_kernel(const float4* __restrict__ posh,
       }
     }
   }
-  gas_accel_canonical[sorted_canonical[g]] = make_float4(ax, ay, az, 0.0f);
+  gas_accel_canonical[sorted_canonical[g]] = make_float4(ax, ay, az, signal_speed);
 }
 
-// Schmidt-law star formation: gas above the density threshold converts with
-// probability eps * dt / t_ff per conversion epoch. Conversions are batched
-// (every 16th SPH build, probability scaled accordingly) so the preview
-// delta encoder sees component changes only on occasional keyframes.
+// Schmidt-law conversion is a Poisson process evaluated on physical epochs.
+// Stable particle IDs make draws independent of traversal order and batching.
 __global__ void form_stars_kernel(SimCudaParticle* __restrict__ particles,
                                   float* __restrict__ birth_time_myr,
+                                  const std::uint64_t* __restrict__ particle_ids,
                                   const float* __restrict__ density_canonical,
                                   const int* __restrict__ sorted_canonical,
                                   const std::uint32_t gas_count,
@@ -3667,7 +2287,7 @@ __global__ void form_stars_kernel(SimCudaParticle* __restrict__ particles,
                                   const float efficiency_dt_scaled,
                                   const float grav_const,
                                   const float sim_time_myr,
-                                  const std::uint32_t salt) {
+                                  const std::uint64_t epoch) {
   const std::uint32_t g = blockIdx.x * blockDim.x + threadIdx.x;
   if (g >= gas_count) {
     return;
@@ -3684,12 +2304,12 @@ __global__ void form_stars_kernel(SimCudaParticle* __restrict__ particles,
   // (km/s)^2/kpc^2; sqrt gives kpc/(km/s) = 977.8 Myr.
   const float t_ff_myr =
       sqrtf(0.2945243f / (grav_const * rho)) * 977.79222f;
-  const float p_convert = fminf(efficiency_dt_scaled / t_ff_myr, 0.25f);
-
-  // Cheap counter-based RNG (xorshift of slot + salt).
-  std::uint32_t r = (g * 2654435761u) ^ (salt * 2246822519u);
-  r ^= r << 13; r ^= r >> 17; r ^= r << 5;
-  const float u = static_cast<float>(r & 0x00FFFFFFu) / 16777216.0f;
+  const float p_convert = -expm1f(-efficiency_dt_scaled / t_ff_myr);
+  std::uint64_t r = particle_ids[canonical] ^ (epoch * 0x9e3779b97f4a7c15ULL);
+  r = (r ^ (r >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  r = (r ^ (r >> 27)) * 0x94d049bb133111ebULL;
+  r ^= r >> 31;
+  const float u = static_cast<float>(r >> 40) / 16777216.0f;
   if (u < p_convert) {
     particles[canonical].component = 5u;
     birth_time_myr[canonical] = sim_time_myr;
@@ -3855,20 +2475,33 @@ int build_gas_structure(DeviceState* state,
   // from scanning `rings` shells (ceil(h_max / cell)); the outer rings are
   // pruned per cell against the reachable smoothing lengths, so dense
   // floor-h regions touch only their immediate neighborhood.
-  double max_extent_cells = 0.0;
   double cell_kpc = 0.25;
   int nx = 0;
   int ny = 0;
   int nz = 0;
-  for (;;) {
-    nx = max(1, static_cast<int>(std::ceil((gas_max[0] - gas_min[0]) / cell_kpc)) + 2);
-    ny = max(1, static_cast<int>(std::ceil((gas_max[1] - gas_min[1]) / cell_kpc)) + 2);
-    nz = max(1, static_cast<int>(std::ceil((gas_max[2] - gas_min[2]) / cell_kpc)) + 2);
-    max_extent_cells = static_cast<double>(nx) * ny * nz;
-    if (max_extent_cells <= static_cast<double>(kMaxShortRangeCells)) {
+  for (int coarsening = 0; coarsening < 64; ++coarsening) {
+    double dimensions[3];
+    bool fits = true;
+    for (int axis = 0; axis < 3; ++axis) {
+      const double extent = gas_max[axis] - gas_min[axis];
+      if (!std::isfinite(extent) || extent < 0.0 || extent > 2.0 * kMaxParticlePositionKpc) {
+        fill_error(error_buffer, error_buffer_len, "gas extent exceeded the supported CUDA domain"); return 1;
+      }
+      dimensions[axis] = std::max(1.0, std::ceil(extent / cell_kpc) + 2.0);
+      fits = fits && dimensions[axis] <= static_cast<double>(kMaxGasCells);
+    }
+    // Do all coarsening and product checks in double. Casting first can
+    // overflow int before the cell-count cap has a chance to coarsen.
+    if (fits && dimensions[0] * dimensions[1] * dimensions[2] <= static_cast<double>(kMaxGasCells)) {
+      nx = static_cast<int>(dimensions[0]);
+      ny = static_cast<int>(dimensions[1]);
+      nz = static_cast<int>(dimensions[2]);
       break;
     }
     cell_kpc *= 1.5;
+  }
+  if (nx == 0) {
+    fill_error(error_buffer, error_buffer_len, "gas grid could not be bounded within 64 coarsenings"); return 1;
   }
   const int rings =
       max(1, static_cast<int>(std::ceil(0.45 / cell_kpc - 1.0e-6)));
@@ -4030,17 +2663,17 @@ int build_gas_structure(DeviceState* state,
     }
   }
 
-  state->sph_build_counter += 1;
+  const double formation_interval_myr = 8.0 * state->base_timestep_myr;
   if (state->star_formation_efficiency > 0.0 &&
       state->star_formation_density > 0.0 &&
-      state->sph_build_counter % 16 == 0) {
-    // dt per conversion epoch: 16 builds at roughly the current substep
-    // cadence; base_timestep is a good stand-in since builds track substeps.
-    const float epoch_dt_myr =
-        static_cast<float>(16.0 * state->base_timestep_myr * 0.5);
+      state->formation_elapsed_myr + 1.0e-10 * formation_interval_myr >= formation_interval_myr) {
+    const float epoch_dt_myr = static_cast<float>(state->formation_elapsed_myr);
+    state->formation_elapsed_myr = 0.0;
+    state->formation_epoch += 1;
     form_stars_kernel<<<gas_blocks, threads_per_block, 0, state->compute_stream>>>(
         state->particles,
         state->birth_time_myr,
+        state->particle_ids,
         state->gas_density_canonical,
         state->gas_sorted_canonical,
         state->gas_count,
@@ -4048,7 +2681,7 @@ int build_gas_structure(DeviceState* state,
         static_cast<float>(state->star_formation_efficiency) * epoch_dt_myr,
         static_cast<float>(state->grav_const),
         static_cast<float>(state->sim_time_myr),
-        static_cast<std::uint32_t>(state->sph_build_counter));
+        state->formation_epoch);
   }
   cuda_status = cudaGetLastError();
   if (cuda_status != cudaSuccess) {
@@ -4099,9 +2732,9 @@ int build_force_state(DeviceState* state,
   }
 
   stage_start = std::chrono::steady_clock::now();
-  if (update_short_range_grid(state, error_buffer, error_buffer_len) != 0) {
-    return 1;
-  }
+  const double max_pm_cell = std::max(state->cell_size[0], std::max(state->cell_size[1], state->cell_size[2]));
+  state->short_pm_softening_kpc = std::max(1.25 * max_pm_cell, 2.0 * state->max_softening_kpc);
+  state->short_cutoff_kpc = 6.0 * state->short_pm_softening_kpc;
   if (finish_stage("update_short_range_grid", stage_start) != 0) {
     return 1;
   }
@@ -4130,7 +2763,7 @@ int build_force_state(DeviceState* state,
   }
 
   stage_start = std::chrono::steady_clock::now();
-  if (build_short_range_structure(state, error_buffer, error_buffer_len) != 0) {
+  if (build_global_gravity_tree(state, error_buffer, error_buffer_len) != 0) {
     return 1;
   }
   if (finish_stage("build_short_range_structure", stage_start) != 0) {
@@ -4161,33 +2794,33 @@ int apply_force_kick_from_state(DeviceState* state,
                                 const double pending_fast_dt_myr,
                                 const double pending_slow_dt_myr,
                                 char* error_buffer,
-                                const std::size_t error_buffer_len) {
-  cudaError_t cuda_status =
+                                const std::size_t error_buffer_len,
+                                const bool evaluate_only = false) {
+  if (profile_force_stages()) {
+    if (state->interaction_stats == nullptr && cudaMalloc(reinterpret_cast<void**>(&state->interaction_stats), 24 * sizeof(unsigned long long)) != cudaSuccess) {
+      fill_error(error_buffer, error_buffer_len, "interaction profiler allocation failed"); return 1;
+    }
+    if (cudaMemsetAsync(state->interaction_stats, 0, 24 * sizeof(unsigned long long), state->compute_stream) != cudaSuccess) {
+      fill_error(error_buffer, error_buffer_len, "interaction profiler clear failed"); return 1;
+    }
+  }
+  cudaError_t cuda_status = state->max_accel_sq == nullptr ? cudaSuccess :
       cudaMemsetAsync(state->max_accel_sq, 0, sizeof(double), state->compute_stream);
   if (cuda_status != cudaSuccess) {
     fill_cuda_error(error_buffer, error_buffer_len, "max acceleration clear failed", cuda_status);
     return 1;
   }
-  PyramidDeviceView pyramid;
-  std::uint32_t source_count = 0;
-  if (state->short_cell_count > 0 && state->short_source_particle_count > 0) {
-    source_count = state->short_source_particle_count;
-    pyramid.level_count = state->pyramid_level_count;
-    for (int level = 0; level < state->pyramid_level_count; ++level) {
-      pyramid.nx[level] = state->pyramid_nx[level];
-      pyramid.ny[level] = state->pyramid_ny[level];
-      pyramid.nz[level] = state->pyramid_nz[level];
-      pyramid.moments[level] = level == 0
-          ? state->cell_moments_f4
-          : state->cell_moments_f4 + state->short_cell_count + state->pyramid_offset[level];
-    }
-  }
-  const int direct_neighborhood_threshold =
-      state->particle_count <= 300'000u ? kShortRangeDirectNeighborhoodThresholdLowN
-                                        : kShortRangeDirectNeighborhoodThresholdDefault;
+  const std::uint32_t source_count = state->short_source_particle_count;
 
   const int kick_blocks = static_cast<int>(
       (state->particle_count + threads_per_block - 1) / threads_per_block);
+  gather_smbh_sources<<<(state->galaxy_count + 255u) / 256u, 256, 0, state->compute_stream>>>(
+      state->particles, state->galaxy_smbh_indices, state->galaxy_count, state->smbh_sources);
+  cuda_status = cudaGetLastError();
+  if (cuda_status != cudaSuccess) {
+    fill_cuda_error(error_buffer, error_buffer_len, "SMBH source snapshot failed", cuda_status);
+    return 1;
+  }
   kick_particles_global<<<kick_blocks, threads_per_block, 0, state->compute_stream>>>(
       state->particles,
     state->particle_count,
@@ -4206,32 +2839,25 @@ int apply_force_kick_from_state(DeviceState* state,
     state->short_sorted_particle_indices,
     state->non_source_indices,
     source_count,
-    state->short_cell_start,
-    state->short_cell_end,
-    state->short_neighborhood_occupancy,
     state->sorted_source_posm,
     state->sorted_source_softening,
-    state->octant_moments_f4,
-    pyramid,
-    state->short_nx,
-    state->short_ny,
-    state->short_nz,
-    state->short_domain_origin[0],
-    state->short_domain_origin[1],
-    state->short_domain_origin[2],
-    state->short_cell_size[0],
-    state->short_cell_size[1],
-    state->short_cell_size[2],
     state->short_cutoff_kpc,
     state->short_pm_softening_kpc,
-    state->max_softening_kpc,
-    direct_neighborhood_threshold,
+    state->opening_angle,
     state->short_range_target_baryons_only ? 1 : 0,
     state->galaxy_smbh_indices,
+    state->gravity_nodes,
+    state->gravity_leaf_centers,
+    state->gravity_leaf_base,
+    make_double3(state->gravity_origin[0], state->gravity_origin[1], state->gravity_origin[2]),
+    !scalar_tree_traversal(),
+    state->interaction_stats,
+    state->smbh_sources,
     state->galaxy_count,
     state->grav_const,
     state->enable_smbh_post_newtonian ? 1 : 0,
     state->max_accel_sq,
+    evaluate_only ? 1 : 0,
     dt_fast_myr,
     dt_slow_myr,
     pending_fast_dt_myr,
@@ -4246,6 +2872,19 @@ int apply_force_kick_from_state(DeviceState* state,
     return 1;
   }
 
+  if (state->interaction_stats != nullptr) {
+    unsigned long long stats[24]{};
+    const auto status = cudaMemcpyAsync(stats, state->interaction_stats, sizeof(stats), cudaMemcpyDeviceToHost, state->compute_stream);
+    if (status != cudaSuccess || cudaStreamSynchronize(state->compute_stream) != cudaSuccess) {
+      fill_error(error_buffer, error_buffer_len, "interaction profiler download failed"); return 1;
+    }
+    for (int component = 0; component < 6; ++component) {
+      const auto n = stats[4 * component];
+      if (n > 0) std::fprintf(stderr, "[sim-cuda] traversal component=%d targets=%llu nodes_per_target=%.1f direct_per_target=%.1f accepted_per_target=%.1f\n",
+          component, n, static_cast<double>(stats[4 * component + 1]) / n,
+          static_cast<double>(stats[4 * component + 2]) / n, static_cast<double>(stats[4 * component + 3]) / n);
+    }
+  }
   return 0;
 }
 
@@ -4280,9 +2919,22 @@ int run_steps(DeviceState* state,
     return 0;
   };
 
+  // Establish acceleration limits before selecting the first timestep,
+  // including cold starts where velocity alone says nothing about gravity.
+  if (!state->force_state_valid) {
+    if (build_force_state(state, error_buffer, error_buffer_len) != 0 ||
+        apply_force_kick_from_state(state, threads_per_block, 0.0, 0.0, 0.0, 0.0,
+                                   error_buffer, error_buffer_len, true) != 0) {
+      return 1;
+    }
+  }
+  state->required_substeps = 1;
+  state->selected_substeps = 1;
   for (std::uint32_t step = 0; step < step_count; ++step) {
+    const double step_start_myr = state->sim_time_myr;
     const std::uint32_t substeps =
         estimate_substeps_for_step(state, dt_myr, error_buffer, error_buffer_len);
+    if (substeps == 0) return 1;
     const double substep_dt_myr = dt_myr / static_cast<double>(std::max(1u, substeps));
     const double half_substep_dt_myr = 0.5 * substep_dt_myr;
     // The slow bin's leapfrog runs at twice the substep: its opening half-kick
@@ -4340,6 +2992,8 @@ int run_steps(DeviceState* state,
         return 1;
       }
       state->force_state_valid = false;
+      state->sim_time_myr = step_start_myr + static_cast<double>(substep + 1) * substep_dt_myr;
+      state->formation_elapsed_myr += substep_dt_myr;
       if (finish_profile_stage("run_steps.drift", stage_start) != 0) {
         return 1;
       }
@@ -4365,7 +3019,7 @@ int run_steps(DeviceState* state,
         // Defer the closing half-kick: it fuses with the next advance's
         // opening kick against this exact force state (which stays valid —
         // nothing drifts between advances). External phase-space reads go
-        // through synchronize_pending_kick, so downloads stay exact.
+        // through prepare_synchronized_particles, so downloads stay exact.
         // Snapshot the bin epoch HERE: the pending dts were scheduled under
         // the current bins, and both consumption paths (the next advance's
         // fused opening kick, after assign_time_bins reassigns, and an
@@ -4397,23 +3051,9 @@ int run_steps(DeviceState* state,
     }
   }
 
-  state->sim_time_myr += advanced_myr;
   fill_basic_diagnostics(*state, advanced_myr, diagnostics);
-  // The potential energy estimate only feeds the diagnostics panel; refresh
-  // it every few advances instead of paying an extra FFT per step.
-  state->pe_age = std::min(
-      4, state->pe_age + static_cast<int>(std::min<std::uint32_t>(step_count, 4u)));
-  if (state->pe_age >= 4 || state->last_potential_energy == 0.0) {
-    double potential_energy = 0.0;
-    if (compute_potential_energy(state, &potential_energy, error_buffer, error_buffer_len) != 0) {
-      return 1;
-    }
-    if (potential_energy != 0.0) {
-      state->last_potential_energy = potential_energy;
-    }
-    state->pe_age = 0;
-  }
-  diagnostics->estimated_potential_energy = state->last_potential_energy;
+  // Fast summaries deliberately omit potential energy. The dedicated fresh
+  // diagnostics API computes a synchronized, current-coordinate estimate.
   return 0;
 }
 
@@ -4421,29 +3061,92 @@ int run_steps(DeviceState* state,
 // (non-staggered) phase space. The force state is still valid whenever a kick
 // is pending — nothing drifts between advances — so this is exactly the
 // launch run_steps skipped, just performed early.
-int synchronize_pending_kick(DeviceState* state,
+int prepare_synchronized_particles(DeviceState* state,
                              char* error_buffer,
                              const std::size_t error_buffer_len) {
-  if (!state->half_kick_pending) {
-    return 0;
-  }
-  if (!state->force_state_valid &&
-      build_force_state(state, error_buffer, error_buffer_len) != 0) {
+  const auto copy_status = cudaMemcpyAsync(state->particles_scratch, state->particles,
+      state->particle_count * sizeof(SimCudaParticle), cudaMemcpyDeviceToDevice, state->compute_stream);
+  if (copy_status != cudaSuccess) {
+    fill_cuda_error(error_buffer, error_buffer_len, "synchronized particle copy failed", copy_status);
     return 1;
   }
-  if (apply_force_kick_from_state(state,
+  if (!state->half_kick_pending) return 0;
+  // Apply the deferred kick to an observation-only copy. In particular,
+  // velocity-dependent PN forces and floating-point kick fusion must not be
+  // changed by taking a snapshot or asking for diagnostics.
+  std::swap(state->particles, state->particles_scratch);
+  auto* live_accel = state->accel_mag;
+  auto* live_max = state->max_accel_sq;
+  state->accel_mag = state->accel_mag_scratch;
+  state->max_accel_sq = nullptr;
+  const int result = apply_force_kick_from_state(state,
                                   256,
                                   0.0,
                                   0.0,
                                   state->pending_fast_dt_myr,
                                   state->pending_slow_dt_myr,
                                   error_buffer,
-                                  error_buffer_len) != 0) {
-    return 1;
-  }
-  state->half_kick_pending = false;
-  return 0;
+                                  error_buffer_len);
+  state->accel_mag = live_accel;
+  state->max_accel_sq = live_max;
+  std::swap(state->particles, state->particles_scratch);
+  return result;
 }
+
+struct CurrentPotentialEnergyAccessor {
+  const SimCudaParticle* particles;
+  std::uint64_t count;
+  const int* sorted_indices;
+  const int* non_source_indices;
+  std::uint32_t source_count;
+  const GravityTreeNode* nodes;
+  const double3* centers;
+  std::uint32_t leaf_base;
+  const float4* sources;
+  const float* softenings;
+  double3 origin;
+  const int* smbh_indices;
+  std::uint32_t galaxy_count;
+  double grav;
+  double theta_sq;
+
+  __device__ double operator()(const std::uint64_t slot) const {
+    const auto index = source_count == 0 ? slot : static_cast<std::uint64_t>(
+        slot < source_count ? sorted_indices[slot] : non_source_indices[slot - source_count]);
+    const SimCudaParticle p = particles[index];
+    if (!(p.mass_msun > 0.0)) return 0.0;
+    double potential = 0.0;
+    if (count <= 4096) {
+      // Small validation fixtures get an independent, double-precision exact
+      // sum, without tree self terms or a mesh-resolution-dependent energy.
+      for (std::uint64_t other = 0; other < count; ++other) {
+        if (other == index) continue;
+        const auto q = particles[other];
+        const double dx = q.position_kpc[0] - p.position_kpc[0];
+        const double dy = q.position_kpc[1] - p.position_kpc[1];
+        const double dz = q.position_kpc[2] - p.position_kpc[2];
+        const double eps = fmax(q.softening_kpc, p.softening_kpc);
+        potential -= q.mass_msun / sqrt(dx * dx + dy * dy + dz * dz + eps * eps);
+      }
+    } else {
+      if (source_count > 0) potential = sample_gravity_potential(nodes, centers, leaf_base,
+          sources, softenings, source_count, slot < source_count ? static_cast<int>(slot) : -1,
+          make_double3(p.position_kpc[0], p.position_kpc[1], p.position_kpc[2]), origin,
+          p.softening_kpc, p.mass_msun, theta_sq);
+      for (std::uint32_t galaxy = 0; galaxy < galaxy_count; ++galaxy) {
+        const int other = smbh_indices[galaxy];
+        if (other < 0 || static_cast<std::uint64_t>(other) == index) continue;
+        const auto q = particles[other];
+        const double dx = q.position_kpc[0] - p.position_kpc[0];
+        const double dy = q.position_kpc[1] - p.position_kpc[1];
+        const double dz = q.position_kpc[2] - p.position_kpc[2];
+        const double eps = fmax(q.softening_kpc, p.softening_kpc);
+        potential -= q.mass_msun / sqrt(dx * dx + dy * dy + dz * dz + eps * eps);
+      }
+    }
+    return 0.5 * grav * p.mass_msun * potential;
+  }
+};
 
 }  // namespace
 
@@ -4451,31 +3154,72 @@ extern "C" int sim_cuda_create(const SimCudaCreateParams* params,
                                const SimCudaParticle* particles,
                                void** out_handle,
                                char* error_buffer,
-                               std::size_t error_buffer_len) {
+                               std::size_t error_buffer_len) try {
   if (params == nullptr || particles == nullptr || out_handle == nullptr) {
     fill_error(error_buffer, error_buffer_len, "invalid create parameters");
     return 1;
   }
+  *out_handle = nullptr;
 
-  if (params->particle_count == 0 || params->galaxy_count == 0) {
+  if (params->particle_count == 0 || params->particle_count > 8'000'000u ||
+      params->galaxy_count == 0 || params->galaxy_count > 1024u) {
     fill_error(error_buffer, error_buffer_len, "simulation needs particles and galaxies");
     return 1;
   }
-  if (params->mesh_resolution[0] == 0 || params->mesh_resolution[1] == 0 ||
-      params->mesh_resolution[2] == 0) {
-    fill_error(error_buffer, error_buffer_len, "mesh resolution must be positive");
-    return 1;
+  std::size_t mesh_cells = 1;
+  for (const auto dimension : params->mesh_resolution) {
+    if (dimension < 16u || dimension > 256u) {
+      fill_error(error_buffer, error_buffer_len, "mesh resolution outside 16..256"); return 1;
+    }
+    mesh_cells *= dimension;
+  }
+  if (mesh_cells > 16'777'216u || params->max_substeps == 0 || params->max_substeps > 128u ||
+      !std::isfinite(params->grav_const_kpc_kms2_per_msun) || params->grav_const_kpc_kms2_per_msun <= 0.0 ||
+      params->grav_const_kpc_kms2_per_msun > 1.0 ||
+      !std::isfinite(params->base_timestep_myr) || params->base_timestep_myr < 1.0e-9 || params->base_timestep_myr > 10.0 ||
+      !std::isfinite(params->cfl_safety_factor) || params->cfl_safety_factor <= 0.0 || params->cfl_safety_factor > 1.0 ||
+      !std::isfinite(params->opening_angle) || params->opening_angle < 0.1 || params->opening_angle > 1.0 ||
+      !std::isfinite(params->gas_sound_speed_kms) || params->gas_sound_speed_kms < 0.0 || params->gas_sound_speed_kms > 10'000.0 ||
+      !std::isfinite(params->gas_viscosity_alpha) || params->gas_viscosity_alpha < 0.0 || params->gas_viscosity_alpha > 10.0 ||
+      !std::isfinite(params->gas_smoothing_eta) || params->gas_smoothing_eta <= 0.0 || params->gas_smoothing_eta > 10.0 ||
+      !std::isfinite(params->star_formation_efficiency) || params->star_formation_efficiency < 0.0 || params->star_formation_efficiency > 1.0e9 ||
+      !std::isfinite(params->star_formation_density_msun_kpc3) || params->star_formation_density_msun_kpc3 <= 0.0 || params->star_formation_density_msun_kpc3 > 1.0e16 ||
+      !std::isfinite(params->feedback_accel) || params->feedback_accel < 0.0 || params->feedback_accel > 1.0e12 ||
+      !std::isfinite(params->feedback_radius_kpc) || params->feedback_radius_kpc < 1.0e-6 || params->feedback_radius_kpc > 1.0e5 ||
+      params->enable_smbh_post_newtonian > 1u) {
+    fill_error(error_buffer, error_buffer_len, "invalid finite CUDA integration/physics parameters"); return 1;
+  }
+  for (std::uint64_t i = 0; i < params->particle_count; ++i) {
+    const auto& particle = particles[i];
+    if (particle.component > 5u || particle.galaxy_index >= params->galaxy_count ||
+        !std::isfinite(particle.mass_msun) || particle.mass_msun < 0.0 ||
+        particle.mass_msun > kMaxParticleMassMsun ||
+        (particle.component == 4u && particle.mass_msun == 0.0) ||
+        !std::isfinite(particle.softening_kpc) || particle.softening_kpc < 1.0e-6 || particle.softening_kpc > 1.0e5) {
+      fill_error(error_buffer, error_buffer_len, "invalid CUDA particle metadata"); return 1;
+    }
+    for (int axis = 0; axis < 3; ++axis) {
+      if (!std::isfinite(particle.position_kpc[axis]) || std::abs(particle.position_kpc[axis]) > kMaxParticlePositionKpc ||
+          !std::isfinite(particle.velocity_kms[axis]) || std::abs(particle.velocity_kms[axis]) > kMaxParticleVelocityKms) {
+        fill_error(error_buffer, error_buffer_len, "CUDA particle phase space exceeds supported ranges"); return 1;
+      }
+    }
+    for (const auto color : particle.color_rgba) if (!std::isfinite(color)) {
+      fill_error(error_buffer, error_buffer_len, "non-finite CUDA particle color"); return 1;
+    }
   }
 
-  auto* state = new DeviceState();
+  std::unique_ptr<DeviceState, void (*)(DeviceState*)> owner(new DeviceState(), destroy_state);
+  auto* state = owner.get();
+  state->create_params = *params;
   state->particle_count = params->particle_count;
   state->galaxy_count = params->galaxy_count;
   state->grav_const = params->grav_const_kpc_kms2_per_msun;
   state->base_timestep_myr = params->base_timestep_myr;
   state->enable_smbh_post_newtonian = params->enable_smbh_post_newtonian != 0;
   state->max_substeps = std::max(1u, params->max_substeps);
-  state->cfl_safety_factor = std::max(0.05, params->cfl_safety_factor);
-  state->opening_angle = std::max(0.2, params->opening_angle);
+  state->cfl_safety_factor = params->cfl_safety_factor;
+  state->opening_angle = std::clamp(params->opening_angle, 0.1, 1.0);
   state->nx = static_cast<int>(params->mesh_resolution[0]);
   state->ny = static_cast<int>(params->mesh_resolution[1]);
   state->nz = static_cast<int>(params->mesh_resolution[2]);
@@ -4492,28 +3236,24 @@ extern "C" int sim_cuda_create(const SimCudaCreateParams* params,
       cudaStreamCreateWithFlags(&state->compute_stream, cudaStreamNonBlocking);
   if (cuda_status != cudaSuccess) {
     fill_cuda_error(error_buffer, error_buffer_len, "compute stream creation failed", cuda_status);
-    destroy_state(state);
     return 1;
   }
 
   cuda_status = cudaStreamCreateWithFlags(&state->preview_stream, cudaStreamNonBlocking);
   if (cuda_status != cudaSuccess) {
     fill_cuda_error(error_buffer, error_buffer_len, "preview stream creation failed", cuda_status);
-    destroy_state(state);
     return 1;
   }
 
   cuda_status = cudaEventCreateWithFlags(&state->preview_sample_event, cudaEventDisableTiming);
   if (cuda_status != cudaSuccess) {
     fill_cuda_error(error_buffer, error_buffer_len, "preview sample event creation failed", cuda_status);
-    destroy_state(state);
     return 1;
   }
 
   cuda_status = cudaEventCreateWithFlags(&state->preview_copy_done_event, cudaEventDisableTiming);
   if (cuda_status != cudaSuccess) {
     fill_cuda_error(error_buffer, error_buffer_len, "preview copy event creation failed", cuda_status);
-    destroy_state(state);
     return 1;
   }
 
@@ -4523,14 +3263,12 @@ extern "C" int sim_cuda_create(const SimCudaCreateParams* params,
   cuda_status = cudaMalloc(reinterpret_cast<void**>(&state->particles), particle_bytes);
   if (cuda_status != cudaSuccess) {
     fill_cuda_error(error_buffer, error_buffer_len, "cudaMalloc for particles failed", cuda_status);
-    destroy_state(state);
     return 1;
   }
 
   cuda_status = cudaMemcpy(state->particles, particles, particle_bytes, cudaMemcpyHostToDevice);
   if (cuda_status != cudaSuccess) {
     fill_cuda_error(error_buffer, error_buffer_len, "cudaMemcpy for particles failed", cuda_status);
-    destroy_state(state);
     return 1;
   }
 
@@ -4538,14 +3276,12 @@ extern "C" int sim_cuda_create(const SimCudaCreateParams* params,
       cudaMalloc(reinterpret_cast<void**>(&state->particles_scratch), particle_bytes);
   if (cuda_status != cudaSuccess) {
     fill_cuda_error(error_buffer, error_buffer_len, "cudaMalloc for particle scratch failed", cuda_status);
-    destroy_state(state);
     return 1;
   }
   cuda_status = cudaMalloc(reinterpret_cast<void**>(&state->inverse_index),
                            sizeof(int) * params->particle_count);
   if (cuda_status != cudaSuccess) {
     fill_cuda_error(error_buffer, error_buffer_len, "cudaMalloc for inverse index failed", cuda_status);
-    destroy_state(state);
     return 1;
   }
 
@@ -4557,7 +3293,6 @@ extern "C" int sim_cuda_create(const SimCudaCreateParams* params,
       cudaMalloc(reinterpret_cast<void**>(&state->accel_mag_scratch),
                  sizeof(float) * params->particle_count) != cudaSuccess) {
     fill_error(error_buffer, error_buffer_len, "cudaMalloc for time bins failed");
-    destroy_state(state);
     return 1;
   }
   state->star_formation_efficiency = params->star_formation_efficiency;
@@ -4565,17 +3300,18 @@ extern "C" int sim_cuda_create(const SimCudaCreateParams* params,
   state->feedback_accel = params->feedback_accel;
   state->feedback_radius_kpc = params->feedback_radius_kpc > 0.0 ? params->feedback_radius_kpc : 0.25;
   state->gas_sound_speed_kms = params->gas_sound_speed_kms;
-  state->gas_viscosity_alpha = params->gas_viscosity_alpha > 0.0 ? params->gas_viscosity_alpha : 1.0;
+  state->gas_viscosity_alpha = std::max(0.0, params->gas_viscosity_alpha);
   state->gas_smoothing_eta = params->gas_smoothing_eta > 0.0 ? params->gas_smoothing_eta : 1.3;
-  std::uint32_t gas_count = 0;
+  std::uint32_t gas_count = 0, young_count = 0;
   for (std::uint64_t i = 0; i < params->particle_count; ++i) {
     if (particles[i].component == 4u) {
       gas_count += 1;
     }
+    if (particles[i].component == 5u) young_count += 1;
   }
   state->gas_count = gas_count;
   state->gas_capacity = gas_count;
-  state->young_star_capacity = gas_count;
+  state->young_star_capacity = gas_count + young_count;
   if (cudaMalloc(reinterpret_cast<void**>(&state->smoothing_h),
                  sizeof(float) * params->particle_count) != cudaSuccess ||
       cudaMalloc(reinterpret_cast<void**>(&state->smoothing_h_scratch),
@@ -4583,9 +3319,18 @@ extern "C" int sim_cuda_create(const SimCudaCreateParams* params,
       cudaMalloc(reinterpret_cast<void**>(&state->birth_time_myr),
                  sizeof(float) * params->particle_count) != cudaSuccess ||
       cudaMalloc(reinterpret_cast<void**>(&state->birth_time_scratch),
-                 sizeof(float) * params->particle_count) != cudaSuccess) {
+                 sizeof(float) * params->particle_count) != cudaSuccess ||
+      cudaMalloc(reinterpret_cast<void**>(&state->particle_ids),
+                 sizeof(std::uint64_t) * params->particle_count) != cudaSuccess ||
+      cudaMalloc(reinterpret_cast<void**>(&state->particle_ids_scratch),
+                 sizeof(std::uint64_t) * params->particle_count) != cudaSuccess) {
     fill_error(error_buffer, error_buffer_len, "cudaMalloc for smoothing lengths failed");
-    destroy_state(state);
+    return 1;
+  }
+  initialize_particle_ids<<<(params->particle_count + 255u) / 256u, 256, 0, state->compute_stream>>>(
+      state->particle_ids, params->particle_count);
+  if (cudaGetLastError() != cudaSuccess) {
+    fill_error(error_buffer, error_buffer_len, "particle ID initialization failed");
     return 1;
   }
   {
@@ -4595,8 +3340,7 @@ extern "C" int sim_cuda_create(const SimCudaCreateParams* params,
                    sizeof(float) * params->particle_count,
                    cudaMemcpyHostToDevice) != cudaSuccess) {
       fill_error(error_buffer, error_buffer_len, "birth time upload failed");
-      destroy_state(state);
-      return 1;
+        return 1;
     }
   }
   {
@@ -4615,8 +3359,7 @@ extern "C" int sim_cuda_create(const SimCudaCreateParams* params,
                    sizeof(float) * params->particle_count,
                    cudaMemcpyHostToDevice) != cudaSuccess) {
       fill_error(error_buffer, error_buffer_len, "smoothing length upload failed");
-      destroy_state(state);
-      return 1;
+        return 1;
     }
   }
   if (gas_count > 0) {
@@ -4630,31 +3373,32 @@ extern "C" int sim_cuda_create(const SimCudaCreateParams* params,
         cudaMalloc(reinterpret_cast<void**>(&state->gas_accel),
                    sizeof(float4) * params->particle_count) != cudaSuccess ||
         cudaMalloc(reinterpret_cast<void**>(&state->young_star_indices),
-                   sizeof(int) * n) != cudaSuccess ||
+                   sizeof(int) * state->young_star_capacity) != cudaSuccess ||
         cudaMalloc(reinterpret_cast<void**>(&state->gas_density_canonical),
                    sizeof(float) * params->particle_count) != cudaSuccess) {
       fill_error(error_buffer, error_buffer_len, "cudaMalloc for SPH buffers failed");
-      destroy_state(state);
-      return 1;
+        return 1;
     }
     if (cudaMemset(state->gas_accel, 0, sizeof(float4) * params->particle_count) != cudaSuccess ||
         cudaMemset(state->gas_density_canonical, 0, sizeof(float) * params->particle_count) != cudaSuccess) {
       fill_error(error_buffer, error_buffer_len, "cudaMemset for SPH accel failed");
-      destroy_state(state);
-      return 1;
+        return 1;
     }
   }
   if (cudaMemset(state->time_bins, 0, params->particle_count) != cudaSuccess ||
       cudaMemset(state->previous_time_bins, 0, params->particle_count) != cudaSuccess ||
       cudaMemset(state->accel_mag, 0, sizeof(float) * params->particle_count) != cudaSuccess) {
     fill_error(error_buffer, error_buffer_len, "cudaMemset for time bins failed");
-    destroy_state(state);
     return 1;
   }
 
   std::vector<int> galaxy_smbh_indices(params->galaxy_count, -1);
   for (std::uint64_t i = 0; i < params->particle_count; ++i) {
     if (particles[i].component == 3u && particles[i].galaxy_index < params->galaxy_count) {
+      if (galaxy_smbh_indices[particles[i].galaxy_index] != -1) {
+        fill_error(error_buffer, error_buffer_len, "each galaxy may have only one SMBH anchor");
+        return 1;
+      }
       galaxy_smbh_indices[particles[i].galaxy_index] = static_cast<int>(i);
     }
   }
@@ -4663,7 +3407,6 @@ extern "C" int sim_cuda_create(const SimCudaCreateParams* params,
         return index < 0;
       })) {
     fill_error(error_buffer, error_buffer_len, "every galaxy needs an SMBH anchor particle");
-    destroy_state(state);
     return 1;
   }
 
@@ -4697,7 +3440,6 @@ extern "C" int sim_cuda_create(const SimCudaCreateParams* params,
                     error_buffer_len,
                     "cudaMalloc for max acceleration failed",
                     cuda_status);
-    destroy_state(state);
     return 1;
   }
   cuda_status = cudaMemset(state->max_accel_sq, 0, sizeof(double));
@@ -4706,7 +3448,6 @@ extern "C" int sim_cuda_create(const SimCudaCreateParams* params,
                     error_buffer_len,
                     "cudaMemset for max acceleration failed",
                     cuda_status);
-    destroy_state(state);
     return 1;
   }
   if (state->short_source_particle_count > 0) {
@@ -4717,8 +3458,7 @@ extern "C" int sim_cuda_create(const SimCudaCreateParams* params,
                       error_buffer_len,
                       "cudaMalloc for short-range source indices failed",
                       cuda_status);
-      destroy_state(state);
-      return 1;
+        return 1;
     }
     cuda_status = cudaMemcpy(state->short_source_particle_indices,
                              short_source_particle_indices_host.data(),
@@ -4729,8 +3469,7 @@ extern "C" int sim_cuda_create(const SimCudaCreateParams* params,
                       error_buffer_len,
                       "cudaMemcpy for short-range source indices failed",
                       cuda_status);
-      destroy_state(state);
-      return 1;
+        return 1;
     }
 
     const std::size_t source_count = state->short_source_particle_count;
@@ -4739,8 +3478,7 @@ extern "C" int sim_cuda_create(const SimCudaCreateParams* params,
         cudaMalloc(reinterpret_cast<void**>(&state->sorted_source_softening),
                    sizeof(float) * source_count) != cudaSuccess) {
       fill_error(error_buffer, error_buffer_len, "cudaMalloc for sorted source SoA failed");
-      destroy_state(state);
-      return 1;
+        return 1;
     }
   }
   if (state->non_source_count > 0) {
@@ -4751,8 +3489,7 @@ extern "C" int sim_cuda_create(const SimCudaCreateParams* params,
                       error_buffer_len,
                       "cudaMalloc for non-source indices failed",
                       cuda_status);
-      destroy_state(state);
-      return 1;
+        return 1;
     }
     cuda_status = cudaMemcpy(state->non_source_indices,
                              non_source_indices_host.data(),
@@ -4763,8 +3500,7 @@ extern "C" int sim_cuda_create(const SimCudaCreateParams* params,
                       error_buffer_len,
                       "cudaMemcpy for non-source indices failed",
                       cuda_status);
-      destroy_state(state);
-      return 1;
+        return 1;
     }
   }
   if (state->preview_visible_particle_count > 0) {
@@ -4775,8 +3511,7 @@ extern "C" int sim_cuda_create(const SimCudaCreateParams* params,
                       error_buffer_len,
                       "cudaMalloc for preview visible indices failed",
                       cuda_status);
-      destroy_state(state);
-      return 1;
+        return 1;
     }
     cuda_status = cudaMemcpy(state->preview_visible_particle_indices,
                              preview_visible_particle_indices_host.data(),
@@ -4787,19 +3522,8 @@ extern "C" int sim_cuda_create(const SimCudaCreateParams* params,
                       error_buffer_len,
                       "cudaMemcpy for preview visible indices failed",
                       cuda_status);
-      destroy_state(state);
-      return 1;
+        return 1;
     }
-  }
-  cuda_status = cudaMalloc(reinterpret_cast<void**>(&state->short_sorted_cell_ids),
-                           sizeof(int) * std::max<std::uint32_t>(1, state->short_source_particle_count));
-  if (cuda_status != cudaSuccess) {
-    fill_cuda_error(error_buffer,
-                    error_buffer_len,
-                    "cudaMalloc for short-range cell ids failed",
-                    cuda_status);
-    destroy_state(state);
-    return 1;
   }
   cuda_status = cudaMalloc(reinterpret_cast<void**>(&state->short_sorted_particle_indices),
                            sizeof(int) * std::max<std::uint32_t>(1, state->short_source_particle_count));
@@ -4808,11 +3532,6 @@ extern "C" int sim_cuda_create(const SimCudaCreateParams* params,
                     error_buffer_len,
                     "cudaMalloc for short-range particle indices failed",
                     cuda_status);
-    destroy_state(state);
-    return 1;
-  }
-  if (update_short_range_grid(state, error_buffer, error_buffer_len) != 0) {
-    destroy_state(state);
     return 1;
   }
 
@@ -4822,7 +3541,12 @@ extern "C" int sim_cuda_create(const SimCudaCreateParams* params,
   if (cuda_status != cudaSuccess) {
     fill_cuda_error(
         error_buffer, error_buffer_len, "cudaMalloc for SMBH index buffer failed", cuda_status);
-    destroy_state(state);
+    return 1;
+  }
+  cuda_status = cudaMalloc(reinterpret_cast<void**>(&state->smbh_sources),
+                           sizeof(SimCudaParticle) * params->galaxy_count);
+  if (cuda_status != cudaSuccess) {
+    fill_cuda_error(error_buffer, error_buffer_len, "SMBH source allocation failed", cuda_status);
     return 1;
   }
 
@@ -4833,7 +3557,6 @@ extern "C" int sim_cuda_create(const SimCudaCreateParams* params,
   if (cuda_status != cudaSuccess) {
     fill_cuda_error(
         error_buffer, error_buffer_len, "cudaMemcpy for SMBH index buffer failed", cuda_status);
-    destroy_state(state);
     return 1;
   }
 
@@ -4841,7 +3564,6 @@ extern "C" int sim_cuda_create(const SimCudaCreateParams* params,
       reinterpret_cast<void**>(&state->density_grid), sizeof(cufftReal) * state->real_count);
   if (cuda_status != cudaSuccess) {
     fill_cuda_error(error_buffer, error_buffer_len, "cudaMalloc for density grid failed", cuda_status);
-    destroy_state(state);
     return 1;
   }
 
@@ -4849,7 +3571,6 @@ extern "C" int sim_cuda_create(const SimCudaCreateParams* params,
       reinterpret_cast<void**>(&state->density_k), sizeof(cufftComplex) * state->complex_count);
   if (cuda_status != cudaSuccess) {
     fill_cuda_error(error_buffer, error_buffer_len, "cudaMalloc for density spectrum failed", cuda_status);
-    destroy_state(state);
     return 1;
   }
 
@@ -4857,7 +3578,6 @@ extern "C" int sim_cuda_create(const SimCudaCreateParams* params,
       reinterpret_cast<void**>(&state->force_k), sizeof(cufftComplex) * state->complex_count);
   if (cuda_status != cudaSuccess) {
     fill_cuda_error(error_buffer, error_buffer_len, "cudaMalloc for force spectrum failed", cuda_status);
-    destroy_state(state);
     return 1;
   }
 
@@ -4865,7 +3585,6 @@ extern "C" int sim_cuda_create(const SimCudaCreateParams* params,
       reinterpret_cast<void**>(&state->force_x), sizeof(cufftReal) * state->real_count);
   if (cuda_status != cudaSuccess) {
     fill_cuda_error(error_buffer, error_buffer_len, "cudaMalloc for force_x failed", cuda_status);
-    destroy_state(state);
     return 1;
   }
 
@@ -4873,7 +3592,6 @@ extern "C" int sim_cuda_create(const SimCudaCreateParams* params,
       reinterpret_cast<void**>(&state->force_y), sizeof(cufftReal) * state->real_count);
   if (cuda_status != cudaSuccess) {
     fill_cuda_error(error_buffer, error_buffer_len, "cudaMalloc for force_y failed", cuda_status);
-    destroy_state(state);
     return 1;
   }
 
@@ -4881,7 +3599,6 @@ extern "C" int sim_cuda_create(const SimCudaCreateParams* params,
       reinterpret_cast<void**>(&state->force_z), sizeof(cufftReal) * state->real_count);
   if (cuda_status != cudaSuccess) {
     fill_cuda_error(error_buffer, error_buffer_len, "cudaMalloc for force_z failed", cuda_status);
-    destroy_state(state);
     return 1;
   }
 
@@ -4889,7 +3606,6 @@ extern "C" int sim_cuda_create(const SimCudaCreateParams* params,
       reinterpret_cast<void**>(&state->potential_grid), sizeof(cufftReal) * state->real_count);
   if (cuda_status != cudaSuccess) {
     fill_cuda_error(error_buffer, error_buffer_len, "cudaMalloc for potential grid failed", cuda_status);
-    destroy_state(state);
     return 1;
   }
 
@@ -4897,50 +3613,82 @@ extern "C" int sim_cuda_create(const SimCudaCreateParams* params,
       reinterpret_cast<void**>(&state->greens_k), sizeof(cufftComplex) * state->complex_count);
   if (cuda_status != cudaSuccess) {
     fill_cuda_error(error_buffer, error_buffer_len, "cudaMalloc for Green's function spectrum failed", cuda_status);
-    destroy_state(state);
     return 1;
   }
 
   cufftResult fft_status = cufftPlan3d(&state->forward_plan, state->nx, state->ny, state->nz, CUFFT_R2C);
   if (fft_status != CUFFT_SUCCESS) {
     fill_cufft_error(error_buffer, error_buffer_len, "forward FFT plan creation failed", fft_status);
-    destroy_state(state);
     return 1;
   }
   fft_status = cufftSetStream(state->forward_plan, state->compute_stream);
   if (fft_status != CUFFT_SUCCESS) {
     fill_cufft_error(error_buffer, error_buffer_len, "forward FFT stream binding failed", fft_status);
-    destroy_state(state);
     return 1;
   }
 
   fft_status = cufftPlan3d(&state->inverse_plan, state->nx, state->ny, state->nz, CUFFT_C2R);
   if (fft_status != CUFFT_SUCCESS) {
     fill_cufft_error(error_buffer, error_buffer_len, "inverse FFT plan creation failed", fft_status);
-    destroy_state(state);
     return 1;
   }
   fft_status = cufftSetStream(state->inverse_plan, state->compute_stream);
   if (fft_status != CUFFT_SUCCESS) {
     fill_cufft_error(error_buffer, error_buffer_len, "inverse FFT stream binding failed", fft_status);
-    destroy_state(state);
     return 1;
   }
 
-  *out_handle = state;
+  *out_handle = owner.release();
   return 0;
 }
+catch (const std::exception& error) { fill_error(error_buffer, error_buffer_len, error.what()); return 1; }
+catch (...) { fill_error(error_buffer, error_buffer_len, "unknown native exception"); return 1; }
 
-extern "C" int sim_cuda_destroy(void* handle) {
+extern "C" int sim_cuda_destroy(void* handle) try {
   destroy_state(static_cast<DeviceState*>(handle));
   return 0;
 }
+catch (...) { return 1; }
+
+extern "C" int sim_cuda_diagnostics(void* handle, SimCudaDiagnostics* diagnostics,
+                                     char* error_buffer, std::size_t error_buffer_len) try {
+  if (handle == nullptr || diagnostics == nullptr) {
+    fill_error(error_buffer, error_buffer_len, "invalid diagnostics arguments"); return 1;
+  }
+  auto* state = static_cast<DeviceState*>(handle);
+  if (!state->force_state_valid &&
+      (build_force_state(state, error_buffer, error_buffer_len) != 0 ||
+       apply_force_kick_from_state(state, 256, 0.0, 0.0, 0.0, 0.0,
+                                   error_buffer, error_buffer_len, true) != 0)) return 1;
+  if (prepare_synchronized_particles(state, error_buffer, error_buffer_len) != 0) return 1;
+  try {
+    // Shallow observation view: every pointer still belongs to the live state.
+    // Only scratch particles are read; cache ages and pending kicks stay intact.
+    DeviceState observation = *state;
+    observation.particles = state->particles_scratch;
+    fill_basic_diagnostics(observation, 0.0, diagnostics);
+    CurrentPotentialEnergyAccessor accessor{state->particles, state->particle_count,
+        state->short_sorted_particle_indices, state->non_source_indices,
+        state->short_source_particle_count, state->gravity_nodes, state->gravity_leaf_centers,
+        state->gravity_leaf_base, state->sorted_source_posm, state->sorted_source_softening,
+        make_double3(state->gravity_origin[0], state->gravity_origin[1], state->gravity_origin[2]),
+        state->galaxy_smbh_indices, state->galaxy_count, state->grav_const,
+        std::min(0.3, state->opening_angle) * std::min(0.3, state->opening_angle)};
+    diagnostics->estimated_potential_energy = thrust::transform_reduce(
+        thrust::cuda::par.on(state->compute_stream), thrust::counting_iterator<std::uint64_t>(0),
+        thrust::counting_iterator<std::uint64_t>(state->particle_count), accessor, 0.0, thrust::plus<double>());
+    diagnostics->diagnostics_flags = 3;
+    return 0;
+  } catch (const std::exception& error) { fill_error(error_buffer, error_buffer_len, error.what()); return 1; }
+}
+catch (const std::exception& error) { fill_error(error_buffer, error_buffer_len, error.what()); return 1; }
+catch (...) { fill_error(error_buffer, error_buffer_len, "unknown native exception"); return 1; }
 
 extern "C" int sim_cuda_step(void* handle,
                              std::uint32_t requested_substeps,
                              SimCudaDiagnostics* diagnostics,
                              char* error_buffer,
-                             std::size_t error_buffer_len) {
+                             std::size_t error_buffer_len) try {
   if (handle == nullptr) {
     fill_error(error_buffer, error_buffer_len, "null simulation handle");
     return 1;
@@ -4952,12 +3700,14 @@ extern "C" int sim_cuda_step(void* handle,
   return run_steps(
       state, substeps, dt_myr, state->base_timestep_myr, diagnostics, error_buffer, error_buffer_len);
 }
+catch (const std::exception& error) { fill_error(error_buffer, error_buffer_len, error.what()); return 1; }
+catch (...) { fill_error(error_buffer, error_buffer_len, "unknown native exception"); return 1; }
 
 extern "C" int sim_cuda_advance(void* handle,
                                 std::uint32_t steps,
                                 SimCudaDiagnostics* diagnostics,
                                 char* error_buffer,
-                                std::size_t error_buffer_len) {
+                                std::size_t error_buffer_len) try {
   if (handle == nullptr) {
     fill_error(error_buffer, error_buffer_len, "null simulation handle");
     return 1;
@@ -4973,13 +3723,15 @@ extern "C" int sim_cuda_advance(void* handle,
                    error_buffer,
                    error_buffer_len);
 }
+catch (const std::exception& error) { fill_error(error_buffer, error_buffer_len, error.what()); return 1; }
+catch (...) { fill_error(error_buffer, error_buffer_len, "unknown native exception"); return 1; }
 
 extern "C" int sim_cuda_fill_preview(void* handle,
                                      std::uint32_t max_particles,
                                      SimCudaPreviewParticle* out_particles,
                                      std::uint32_t* out_count,
                                      char* error_buffer,
-                                     std::size_t error_buffer_len) {
+                                     std::size_t error_buffer_len) try {
   if (handle == nullptr || out_particles == nullptr || out_count == nullptr) {
     fill_error(error_buffer, error_buffer_len, "invalid preview parameters");
     return 1;
@@ -5010,12 +3762,14 @@ extern "C" int sim_cuda_fill_preview(void* handle,
   state->preview_in_flight_count = 0;
   return 0;
 }
+catch (const std::exception& error) { fill_error(error_buffer, error_buffer_len, error.what()); return 1; }
+catch (...) { fill_error(error_buffer, error_buffer_len, "unknown native exception"); return 1; }
 
 extern "C" int sim_cuda_request_preview(void* handle,
                                         std::uint32_t max_particles,
                                         std::uint32_t* out_count,
                                         char* error_buffer,
-                                        std::size_t error_buffer_len) {
+                                        std::size_t error_buffer_len) try {
   if (handle == nullptr || out_count == nullptr) {
     fill_error(error_buffer, error_buffer_len, "invalid preview request parameters");
     return 1;
@@ -5024,6 +3778,8 @@ extern "C" int sim_cuda_request_preview(void* handle,
   auto* state = static_cast<DeviceState*>(handle);
   return schedule_preview_capture(state, max_particles, out_count, error_buffer, error_buffer_len);
 }
+catch (const std::exception& error) { fill_error(error_buffer, error_buffer_len, error.what()); return 1; }
+catch (...) { fill_error(error_buffer, error_buffer_len, "unknown native exception"); return 1; }
 
 extern "C" int sim_cuda_collect_preview(void* handle,
                                         SimCudaPreviewParticle* out_particles,
@@ -5031,7 +3787,7 @@ extern "C" int sim_cuda_collect_preview(void* handle,
                                         std::uint32_t* out_count,
                                         int* out_ready,
                                         char* error_buffer,
-                                        std::size_t error_buffer_len) {
+                                        std::size_t error_buffer_len) try {
   if (handle == nullptr || out_particles == nullptr || out_count == nullptr || out_ready == nullptr) {
     fill_error(error_buffer, error_buffer_len, "invalid preview collect parameters");
     return 1;
@@ -5068,12 +3824,14 @@ extern "C" int sim_cuda_collect_preview(void* handle,
   state->preview_in_flight_count = 0;
   return 0;
 }
+catch (const std::exception& error) { fill_error(error_buffer, error_buffer_len, error.what()); return 1; }
+catch (...) { fill_error(error_buffer, error_buffer_len, "unknown native exception"); return 1; }
 
 extern "C" int sim_cuda_copy_particles(void* handle,
                                        SimCudaParticle* out_particles,
                                        std::uint64_t particle_capacity,
                                        char* error_buffer,
-                                       std::size_t error_buffer_len) {
+                                       std::size_t error_buffer_len) try {
   if (handle == nullptr || out_particles == nullptr) {
     fill_error(error_buffer, error_buffer_len, "invalid particle copy parameters");
     return 1;
@@ -5084,7 +3842,7 @@ extern "C" int sim_cuda_copy_particles(void* handle,
     fill_error(error_buffer, error_buffer_len, "particle capacity smaller than simulation state");
     return 1;
   }
-  if (synchronize_pending_kick(state, error_buffer, error_buffer_len) != 0) {
+  if (prepare_synchronized_particles(state, error_buffer, error_buffer_len) != 0) {
     return 1;
   }
   // The compute stream is non-blocking: the default-stream memcpy below does
@@ -5098,7 +3856,7 @@ extern "C" int sim_cuda_copy_particles(void* handle,
   }
 
   const cudaError_t cuda_status = cudaMemcpy(out_particles,
-                                             state->particles,
+                                             state->particles_scratch,
                                              sizeof(SimCudaParticle) * state->particle_count,
                                              cudaMemcpyDeviceToHost);
   if (cuda_status != cudaSuccess) {
@@ -5108,3 +3866,7 @@ extern "C" int sim_cuda_copy_particles(void* handle,
 
   return 0;
 }
+catch (const std::exception& error) { fill_error(error_buffer, error_buffer_len, error.what()); return 1; }
+catch (...) { fill_error(error_buffer, error_buffer_len, "unknown native exception"); return 1; }
+
+#include "checkpoint.cuh"

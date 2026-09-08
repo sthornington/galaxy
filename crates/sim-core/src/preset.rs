@@ -95,18 +95,18 @@ fn remove_com_velocity(galaxies: &mut [GalaxyConfig]) {
     let mut momentum = [0.0_f64; 3];
     let mut total_mass = 0.0_f64;
     for galaxy in galaxies.iter() {
-        let mass = total_galaxy_mass_msun(galaxy) + galaxy.gas_mass_msun;
+        let mass = total_galaxy_mass_msun(galaxy);
         total_mass += mass;
-        for axis in 0..3 {
-            momentum[axis] += mass * galaxy.velocity_kms[axis];
+        for (p, velocity) in momentum.iter_mut().zip(galaxy.velocity_kms) {
+            *p += mass * velocity;
         }
     }
     if total_mass <= 0.0 {
         return;
     }
     for galaxy in galaxies.iter_mut() {
-        for axis in 0..3 {
-            galaxy.velocity_kms[axis] -= momentum[axis] / total_mass;
+        for (velocity, p) in galaxy.velocity_kms.iter_mut().zip(momentum) {
+            *velocity -= p / total_mass;
         }
     }
 }
@@ -127,41 +127,45 @@ fn gravity_defaults() -> GravityConfig {
 
 fn relativity_defaults() -> RelativityConfig {
     RelativityConfig {
-        enable_weak_field_mesh: true,
+        enable_weak_field_mesh: false,
         enable_smbh_post_newtonian: true,
         observer_effects: ObserverEffectsConfig {
-            doppler_boosting: true,
-            gravitational_redshift: true,
-            weak_lensing: true,
-            time_delay: true,
+            doppler_boosting: false,
+            gravitational_redshift: false,
+            weak_lensing: false,
+            time_delay: false,
         },
     }
 }
 
 fn preview_defaults() -> PreviewConfig {
     PreviewConfig {
-        particle_budget: 500_000,
-        target_fps: 120,
+        particle_budget: 524_288,
+        target_fps: 30,
     }
 }
 
 fn snapshot_defaults() -> SnapshotConfig {
     SnapshotConfig {
         directory: "output/snapshots".to_string(),
-        cadence_steps: 120,
+        // Automatic checkpoints are opt-in; full restart state can be large.
+        cadence_steps: 0,
     }
 }
 
 fn integration_defaults() -> TimeIntegrationConfig {
     TimeIntegrationConfig {
-        base_timestep_myr: 0.2,
-        max_substeps: 8,
+        // Resolve the measured early full-resolution gas CFL requirement.
+        // The ceiling does not force unused substeps; monitor cap telemetry
+        // again as the encounter evolves.
+        base_timestep_myr: 0.1,
+        max_substeps: 32,
         cfl_safety_factor: 0.35,
     }
 }
 
 fn total_galaxy_mass_msun(galaxy: &GalaxyConfig) -> f64 {
-    galaxy.halo_mass_msun + galaxy.disk_mass_msun + galaxy.bulge_mass_msun + galaxy.smbh.mass_msun
+    galaxy.total_mass_msun()
 }
 
 fn circular_speed_kms(total_mass_msun: f64, radius_kpc: f64) -> f64 {
@@ -184,9 +188,9 @@ fn set_bound_pair_orbit(
     let start_true_anomaly = (-130.0_f64).to_radians();
     let cos_f = start_true_anomaly.cos();
     let sin_f = start_true_anomaly.sin();
-    let eccentricity =
-        ((pericenter_kpc - current_radius) / (current_radius * cos_f - pericenter_kpc))
-            .clamp(0.05, 0.92);
+    let eccentricity = ((pericenter_kpc - current_radius)
+        / (current_radius * cos_f - pericenter_kpc))
+        .clamp(0.05, 0.92);
     let semi_latus_rectum = pericenter_kpc * (1.0 + eccentricity);
     // If the eccentricity clamp engaged, the requested radius no longer lies on the
     // conic; recompute the starting separation from the clamped orbit so positions
@@ -229,8 +233,7 @@ fn set_direct_infall_pair_orbit(
     let secondary_mass = total_galaxy_mass_msun(secondary);
     let total_mass = primary_mass + secondary_mass;
     let separation = separation_kpc.max(1.0e-6);
-    let escape_speed =
-        (2.0 * GRAV_CONST_KPC_KMS2_PER_MSUN * total_mass / separation).sqrt();
+    let escape_speed = (2.0 * GRAV_CONST_KPC_KMS2_PER_MSUN * total_mass / separation).sqrt();
     let relative_speed = escape_speed * speed_fraction_of_escape.clamp(0.0, 0.999);
     let tangential_speed = relative_speed * tangential_fraction_of_total.clamp(0.0, 0.95);
     let radial_speed = -(relative_speed * relative_speed - tangential_speed * tangential_speed)
@@ -258,15 +261,19 @@ fn set_direct_infall_pair_orbit(
 fn set_equal_triple_ring_orbit(galaxies: &mut [GalaxyConfig], orbital_radius_kpc: f64) -> f64 {
     debug_assert!(galaxies.len() == 3);
     let per_galaxy_mass = total_galaxy_mass_msun(&galaxies[0]);
-    let orbital_speed =
-        (GRAV_CONST_KPC_KMS2_PER_MSUN * per_galaxy_mass * (3.0_f64).sqrt() / (3.0 * orbital_radius_kpc.max(1.0e-6)))
-            .sqrt();
+    let orbital_speed = (GRAV_CONST_KPC_KMS2_PER_MSUN * per_galaxy_mass * (3.0_f64).sqrt()
+        / (3.0 * orbital_radius_kpc.max(1.0e-6)))
+    .sqrt();
 
     for (index, galaxy) in galaxies.iter_mut().enumerate() {
         let angle = index as f64 * (2.0 * std::f64::consts::PI / 3.0);
         let cos_angle = angle.cos();
         let sin_angle = angle.sin();
-        galaxy.position_kpc = [orbital_radius_kpc * cos_angle, orbital_radius_kpc * sin_angle, 0.0];
+        galaxy.position_kpc = [
+            orbital_radius_kpc * cos_angle,
+            orbital_radius_kpc * sin_angle,
+            0.0,
+        ];
         galaxy.velocity_kms = [-orbital_speed * sin_angle, orbital_speed * cos_angle, 0.0];
     }
 
@@ -375,7 +382,7 @@ fn isolated_spiral() -> MergerPreset {
     MergerPreset {
         id: "isolated-spiral",
         title: "Isolated Spiral Galaxy",
-        summary: "A single Milky-Way-like disk galaxy in equilibrium — watch swing-amplified spiral arms wind up undisturbed.",
+        summary: "An isolated Milky-Way-like model: follow the disk's evolving structure without a companion. Analytic initial conditions are approximate, not a certified equilibrium.",
         config,
     }
 }
@@ -400,22 +407,21 @@ fn major_merger_distant() -> MergerPreset {
     }
 }
 
-/// The showcase run: the distant equal-mass encounter rebuilt at 5.5M
+/// The showcase run: the distant equal-mass encounter rebuilt at 4.7M
 /// particles with the luminous fraction cranked (2.46M star particles).
-/// Halo-to-disk particle mass ratio stays ~20x, low enough that collisional
-/// disk heating is negligible over the merger timescale.
+/// Halo-to-disk particle mass ratio stays ~20x. The long-run numerical
+/// heating of this illustrative configuration still needs calibration.
 fn grand_merger() -> MergerPreset {
     let mut config = major_merger().config;
     config.name = "grand-merger".to_string();
     config.output_directory = "output/grand-merger".to_string();
-    // A finer PM mesh shrinks the force-split radius, moving work from the
-    // (per-particle, superlinear) short-range tree onto the FFT, which is
-    // nearly free at this size. Tuned empirically: 986 ms/step at 192^3.
+    // A finer PM mesh shrinks the force-split radius. Measure the FFT/tree
+    // tradeoff with the current solver before changing this resolution.
     config.gravity.mesh_resolution = [256, 256, 256];
     // Star particles dominate both the picture and the short-range cost, so
     // spend the budget there; the halo is sampled coarser (heavier particles,
-    // extra softening to keep disk heating negligible) since it only needs to
-    // supply a smooth potential.
+    // extra softening to reduce discrete-particle heating) since it mainly
+    // supplies a smooth potential.
     config.gravity.halo_softening_kpc = 0.12;
     {
         let primary = &mut config.galaxies[0];
@@ -438,8 +444,8 @@ fn grand_merger() -> MergerPreset {
 
     MergerPreset {
         id: "grand-merger",
-        title: "Grand Merger (5.5M particles)",
-        summary: "The distant equal-mass collision at full resolution: 2.5 million star particles develop spiral arms, collide, and relax into a remnant. IC generation takes a few minutes.",
+        title: "Grand Merger (4.7M particles)",
+        summary: "A star-rich major collision with 4.71 million particles representing dark matter, stars, gas, and central black holes. A heavyweight showcase starting 60 kpc apart.",
         config,
     }
 }
@@ -514,8 +520,7 @@ fn smbh_playground() -> MergerPreset {
         host.smbh.mass_msun = 5.0e7;
         host.smbh.softening_kpc = 0.02;
         // Cold gas disk: ~12% of the stellar disk mass, twice its scale
-        // radius (defaults), rendered as a distinct fluid layer. Gravity-only
-        // until the SPH solver lands.
+        // radius (defaults), evolved with SPH and rendered as a fluid layer.
         host.gas_mass_msun = 2.6e10;
         host.gas_particle_count = 700_000;
     }
@@ -546,15 +551,9 @@ fn smbh_playground() -> MergerPreset {
     ));
     config.initial_separation_kpc = 0.0;
     config.initial_relative_velocity_kms = 0.0;
-    // The late-stage multi-SMBH brawl slingshots a handful of stars past
-    // 1000 km/s; without a cap they drag the whole system onto an ever-finer
-    // time grid. Capping bounds the wall cost — the error lands only on
-    // those few ejected stars, not the disk.
-    config.integration.max_substeps = 4;
-    // Halved base step: same physics cost per Myr (CFL substeps just
-    // redistribute) but twice the preview frame cadence, halving the
-    // interpolation gap for the fast-moving core.
-    config.integration.base_timestep_myr = 0.1;
+    // Fast ejecta can demand finer steps in this dense encounter. Inherit
+    // the normal accuracy allowance instead of imposing the old cost cap
+    // of four substeps; the UI still reports any later cap hits.
 
     MergerPreset {
         id: "smbh-playground",
@@ -612,10 +611,10 @@ fn uniform_sphere_collapse() -> MergerPreset {
                 bulge_mass_msun: 3.25e11,
                 bulge_scale_radius_kpc: 1.0,
                 bulge_particle_count: 120_000,
-        gas_mass_msun: 0.0,
-        gas_scale_radius_kpc: 0.0,
-        gas_scale_height_kpc: 0.0,
-        gas_particle_count: 0,
+                gas_mass_msun: 0.0,
+                gas_scale_radius_kpc: 0.0,
+                gas_scale_height_kpc: 0.0,
+                gas_particle_count: 0,
                 smbh: SmbhConfig {
                     mass_msun: 0.0,
                     softening_kpc: 0.01,
@@ -714,8 +713,14 @@ fn major_merger_debug() -> MergerPreset {
     let mut config = major_merger().config;
     config.name = "major-merger-debug".to_string();
     config.output_directory = "output/major-merger-debug".to_string();
-    config.integration.base_timestep_myr = 0.2;
-    config.preview.particle_budget = 16_384;
+    // A responsive entry point without changing the full-resolution scene.
+    // Short base steps publish physical updates more frequently; the cap
+    // still reports any accuracy limit reached later in a run.
+    config.integration.base_timestep_myr = 0.1;
+    // The encounter needs more than 16 substeps around 30–60 Myr even
+    // though the initial scene needs only four. Leave headroom for gas CFL.
+    config.integration.max_substeps = 64;
+    config.preview.particle_budget = 131_072;
     config.galaxies[0].halo_particle_count = 80_000;
     config.galaxies[0].disk_particle_count = 32_000;
     config.galaxies[0].bulge_particle_count = 6_400;
@@ -727,8 +732,8 @@ fn major_merger_debug() -> MergerPreset {
 
     MergerPreset {
         id: "major-merger-debug",
-        title: "Major Merger Debug",
-        summary: "Same equal-mass encounter at roughly 10x fewer particles for fast solver debugging.",
+        title: "Interactive Major Merger",
+        summary: "Start here: the equal-mass encounter at 254k simulated particles for responsive exploration. The separate full-resolution scene contains 2.54M particles.",
         config,
     }
 }
@@ -788,7 +793,7 @@ fn minor_merger() -> MergerPreset {
 /// elliptical skimming the disk; M110 is a diffuse dwarf elliptical further
 /// out. Both are on bound, mildly eccentric orbits.
 fn m31_andromeda() -> MergerPreset {
-    let mut m31 = GalaxyConfig {
+    let m31 = GalaxyConfig {
         label: "M31 Andromeda".to_string(),
         equilibrium_snapshot: None,
         initial_profile: GalaxyInitialProfile::AnalyticGalaxy,
@@ -873,7 +878,14 @@ fn m31_andromeda() -> MergerPreset {
         color_rgba: [0.82, 0.86, 1.0, 1.0],
     };
     place_satellite(&m31, &mut m32, [20.0, 8.0, 2.5], 0.4, 0.65, [0.0, 1.0, 0.2]);
-    place_satellite(&m31, &mut m110, [-30.0, 26.0, 11.0], 0.35, 0.6, [1.0, 0.4, -0.2]);
+    place_satellite(
+        &m31,
+        &mut m110,
+        [-30.0, 26.0, 11.0],
+        0.35,
+        0.6,
+        [1.0, 0.4, -0.2],
+    );
     let mut galaxies = vec![m31, m32, m110];
     remove_com_velocity(&mut galaxies);
 
@@ -1127,8 +1139,22 @@ fn m81_group() -> MergerPreset {
         disk_tilt_deg: [30.0, -40.0, 0.0],
         color_rgba: [0.85, 0.95, 1.0, 1.0],
     };
-    place_satellite(&m81, &mut m82, [10.0, 44.0, 9.0], 0.34, 0.5, [-1.0, 0.15, 0.1]);
-    place_satellite(&m81, &mut ngc3077, [28.0, -20.0, -4.0], 0.3, 0.55, [0.6, 1.0, 0.0]);
+    place_satellite(
+        &m81,
+        &mut m82,
+        [10.0, 44.0, 9.0],
+        0.34,
+        0.5,
+        [-1.0, 0.15, 0.1],
+    );
+    place_satellite(
+        &m81,
+        &mut ngc3077,
+        [28.0, -20.0, -4.0],
+        0.3,
+        0.55,
+        [0.6, 1.0, 0.0],
+    );
     let mut galaxies = vec![m81, m82, ngc3077];
     remove_com_velocity(&mut galaxies);
 
@@ -1216,8 +1242,22 @@ fn m87_virgo_giant() -> MergerPreset {
     };
     let mut companion_a = dwarf("NGC 4486A", [36.0, 10.0, 15.0], [0.0, 0.0, 0.0]);
     let mut companion_b = dwarf("NGC 4486B", [-26.0, -31.0, 8.0], [0.0, 0.0, 0.0]);
-    place_satellite(&m87, &mut companion_a, [36.0, 10.0, 15.0], 0.38, 0.3, [0.0, 1.0, -0.4]);
-    place_satellite(&m87, &mut companion_b, [-26.0, -31.0, 8.0], 0.34, 0.35, [1.0, -0.5, 0.0]);
+    place_satellite(
+        &m87,
+        &mut companion_a,
+        [36.0, 10.0, 15.0],
+        0.38,
+        0.3,
+        [0.0, 1.0, -0.4],
+    );
+    place_satellite(
+        &m87,
+        &mut companion_b,
+        [-26.0, -31.0, 8.0],
+        0.34,
+        0.35,
+        [1.0, -0.5, 0.0],
+    );
     let mut galaxies = vec![m87, companion_a, companion_b];
     remove_com_velocity(&mut galaxies);
 

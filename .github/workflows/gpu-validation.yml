@@ -1,0 +1,14 @@
+name: Spark GPU validation
+on:
+  workflow_dispatch:
+jobs:
+  gpu:
+    runs-on: [self-hosted, Linux, ARM64, dgx-spark]
+    concurrency:
+      group: spark-gpu
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --locked --workspace --all-targets
+      - run: cargo test --locked --workspace --all-targets -- --ignored --test-threads=1
+      - run: cargo run --locked --release -p sim-cuda --bin force_check -- --samples 300 --json --max-p99 .05 --max-error .10

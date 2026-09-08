@@ -23,7 +23,10 @@ HOST_JUPYTER_PORT="${HOST_JUPYTER_PORT:-8889}"
 CONTAINER_HTTP_PORT="${CONTAINER_HTTP_PORT:-8080}"
 CONTAINER_JUPYTER_PORT="${CONTAINER_JUPYTER_PORT:-8889}"
 
-docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+if docker container inspect "$CONTAINER_NAME" >/dev/null 2>&1; then
+    printf 'Container %s already exists; remove it explicitly or choose CONTAINER_NAME.\n' "$CONTAINER_NAME" >&2
+    exit 1
+fi
 
 docker run \
     --device nvidia.com/gpu=all \
@@ -31,7 +34,7 @@ docker run \
     --ulimit memlock=-1 \
     --ulimit stack=67108864 \
     --name "$CONTAINER_NAME" \
-    -p "${HOST_JUPYTER_PORT}:${CONTAINER_JUPYTER_PORT}" \
+    -p "127.0.0.1:${HOST_JUPYTER_PORT}:${CONTAINER_JUPYTER_PORT}" \
     -p "${HOST_HTTP_PORT}:${CONTAINER_HTTP_PORT}" \
     -e SIM_SERVER_ADDR="0.0.0.0:${CONTAINER_HTTP_PORT}" \
     -v "$HOME/.cache:/home/sthornington/.cache" \

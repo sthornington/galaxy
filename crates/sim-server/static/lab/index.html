@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#0b1119" />
+  <title>Field — Numerical Studio</title>
+  <link rel="stylesheet" href="/lab/studio.css" />
+  <link rel="stylesheet" href="/studio-nav.css" />
+</head>
+<body>
+  <main class="studio">
+    <header class="topbar suite-header">
+      <a class="suite-brand" href="/" aria-label="Field simulation studio home"><span class="suite-brand-mark" aria-hidden="true">F</span><span><strong>FIELD</strong><small>SIMULATION STUDIO</small></span></a>
+      <nav class="suite-nav" aria-label="Simulation modules"><a id="galaxy-link" data-studio-module="galaxy" href="/">Galaxy</a><a data-studio-module="aero" href="/lab/?module=aero">Aerodynamics</a><a data-studio-module="liquid" href="/lab/?module=liquid">Liquids</a></nav>
+      <span id="connection" class="connection suite-header-actions">Connecting to Spark</span>
+      <p id="module-notice" class="suite-context" role="status" hidden></p>
+    </header>
+
+    <section id="display-controls" class="display-controls" aria-label="Canvas display controls">
+      <div id="liquid-appearance" class="appearance-controls" hidden>
+        <label>View<select id="liquid-style"><option value="surface" selected>Surface</option><option value="particles">Particle balls</option></select></label>
+        <label id="material-label">Shading<select id="liquid-material"><option value="milk">Milk-like · white</option><option value="water">Water-like · blue</option><option value="field">Numerical field colors</option></select></label>
+      </div>
+      <label>Color by<select id="color-field" aria-describedby="display-mode"><option value="speed">Speed · m/s</option><option value="pressure">Pressure · Pa</option><option value="density">Density · kg/m³</option></select></label>
+      <label>Displayed samples<select id="display-quality"><option value="32768">32k · light</option><option value="131072" selected>131k · balanced</option><option value="262144">262k · detail</option></select></label>
+      <p id="display-mode" class="display-mode" role="status">Display controls only · physics unchanged</p>
+    </section>
+
+    <section class="viewport" aria-label="Three-dimensional simulation">
+      <canvas id="field-canvas" tabindex="0" aria-label="3D simulation. Drag to orbit, Shift drag to pan, scroll or pinch to zoom. Arrow keys orbit, plus and minus zoom, Home resets."></canvas>
+      <div class="view-heading"><p id="scene-category" class="eyebrow">CUDA ON SPARK / WEBGL2 ON YOUR MAC</p><h1 id="scene-title">See the flow.</h1><p id="scene-description">Choose an experiment. Explore the field in three dimensions.</p><p id="solver-badge" class="solver-badge" hidden></p><p id="validation-badge" class="validation-badge" hidden></p></div>
+      <div id="domain-caption" class="domain-caption" hidden><strong id="domain-dimensions"></strong><span><i class="axis-x">X</i> <i class="axis-y">Y</i> <i class="axis-z">Z</i> · meters</span></div>
+      <div id="empty-state" class="empty-state"><span class="flow-mark" aria-hidden="true">≋</span><p>A workspace for physical intuition.</p><small>Open a scene from the experiment library.</small></div>
+      <div class="view-tools" aria-label="Camera tools"><button data-camera="perspective" title="Perspective view">3D</button><button data-camera="front" title="Front view">Front</button><button data-camera="top" title="Top view">Top</button><button data-camera="side" title="Side view">Side</button><button data-camera="reset" title="Reset camera (Home)">⌖</button><button id="capture" title="Download this view as a PNG image">Save image ↗</button></div>
+      <div class="view-footer"><span id="render-status">WebGL2 · awaiting a field</span><span id="render-stats">No rendered samples</span></div>
+      <div id="field-legend" class="field-legend" hidden><span id="legend-label">Speed · m/s</span><div class="color-ramp"></div><div class="legend-extents"><span id="legend-min">0</span><span id="legend-max">1</span></div></div>
+    </section>
+
+    <aside class="inspector">
+      <div class="inspector-heading"><p class="eyebrow">EXPERIMENT LIBRARY</p><h2 id="library-title">Wind, made visible.</h2></div>
+      <section id="solver-choice" hidden><label>Liquid solver<select id="liquid-solver"><option value="cuda_mac_apic" selected>Incompressible MAC APIC</option><option value="cuda_wcsph">Reference WCSPH</option></select></label><p id="solver-scope" class="hint"></p><p class="hint">Browsing does not change the active experiment. Open a scene to use its solver.</p></section>
+      <div id="scene-list" class="scene-list"><p class="subtle">Loading available solvers…</p></div>
+      <section class="settings"><h3>Simulation</h3><label>Physics resolution<select id="physics-quality"><option value="balanced">Balanced</option><option value="high">High</option></select></label><p class="hint">Changes the numerical problem when you open or reset a scene. More cells or particles cost more CUDA time.</p></section>
+      <section class="settings"><h3>Display overlays</h3><div class="check-row"><label><input id="show-domain" type="checkbox" checked /> Domain</label><label><input id="show-obstacle" type="checkbox" checked /> Obstacle</label></div><div id="aero-tools"><div class="check-row"><label><input id="show-plane" type="checkbox" checked /> Field slice</label><label><input id="show-flow" type="checkbox" checked /> Velocity glyphs</label></div><label>Slice plane<select id="slice-axis"><option value="1">XZ · height</option><option value="2" selected>XY · span</option><option value="0">YZ · streamwise</option></select></label><label>Slice position<input id="slice-position" type="range" min="0" max="1" step="0.01" value="0.5" /></label></div><label id="particle-size-label" hidden>Display ball size<input id="particle-size" type="range" min="0.6" max="1.8" step="0.05" value="1" /><span class="hint">Display radii compensate for preview thinning; positions and numerical fields are unchanged.</span></label><p class="hint">View, field colors and sample budget are always available above the canvas. Display controls do not change the simulation.</p><p id="surface-notice" class="hint" hidden>Reconstructed display surface. Sampling can omit thin features. Material shading does not change the physics.</p></section>
+      <details class="limits"><summary>Model &amp; scientific limits</summary><p id="model-description">Numerical models are approximations. Inspect stability diagnostics and verify resolution convergence before scientific use.</p><p id="model-limits"></p><p id="provenance" class="mono">Awaiting solver provenance.</p></details>
+    </aside>
+
+    <section class="transport" aria-label="Simulation controls and diagnostics">
+      <div class="transport-row"><div><span id="session-state" class="state-badge">Ready</span><span id="session-id" class="session-id"></span></div><div class="play-controls"><button id="play" class="primary" disabled>Play ▶</button><button id="pause" disabled>Pause</button><button id="step" disabled>Step</button><button id="reset" disabled>Reset</button><button id="stop" class="quiet" disabled>End</button></div></div>
+      <p id="status" role="status" aria-live="polite">Your Galaxy session is separate and will not be changed.</p>
+      <p id="stability-warning" class="warning" role="alert" hidden></p>
+      <div class="performance-strip"><div><span>Physical s / compute wall s</span><strong id="compute-speed">—</strong><small id="compute-caption">No completed CUDA batch</small></div><div><span>Received field rate</span><strong id="field-rate">0 fields/s</strong><small>Last 2 wall seconds · not solver steps</small></div><div><span>Browser draw rate</span><strong id="draw-rate">0 draw/s</strong><small>Recent 2 s draw batches · not physics speed</small></div></div>
+      <div class="telemetry"><div><span>Physical time</span><strong id="time">—</strong></div><div><span id="resolution-label">Simulated cells</span><strong id="resolution">—</strong></div><div><span>Time step</span><strong id="dt">—</strong></div><div><span id="stability-label">CFL / Mach</span><strong id="stability">—</strong></div><div><span id="conservation-label">Mass drift</span><strong id="conservation">—</strong></div><div><span id="extra-label">Reynolds number</span><strong id="extra">—</strong></div></div>
+      <div id="projection-telemetry" class="telemetry projection-telemetry" hidden><div><span>Last projection · max ∇·u</span><strong id="divergence-max">—</strong></div><div><span>Last projection · RMS ∇·u</span><strong id="divergence-rms">—</strong></div><div><span>Pressure iterations</span><strong id="pressure-iterations">—</strong></div><div><span>Active / grid cells</span><strong id="projection-grid">—</strong></div><p class="hint">Divergence describes the last pressure-projected grid, not re-scattered marker velocities. Density is prescribed. Marker-CIC volume is a proxy distinct from capillary-interface volume; zero density deviation is not validation.</p></div>
+      <div id="capillary-telemetry" class="telemetry projection-telemetry" hidden>
+        <div><span>Physical surface tension · σ</span><strong id="surface-tension">—</strong></div>
+        <div><span>Capillary time-step limit</span><strong id="capillary-dt">—</strong></div>
+        <div><span>Reported surface energy</span><strong id="surface-energy">—</strong></div>
+        <div><span>Capillarity</span><strong id="capillary-status">—</strong></div>
+        <div id="interface-volume-telemetry" hidden><span>Level-set volume drift · 3% limit</span><strong id="interface-volume-drift">—</strong><p class="hint">Persistent interface · separate from marker-CIC volume</p></div>
+        <div id="interface-correction-telemetry" hidden><span>Escaped −/+ tracers · corrected nodes</span><strong id="interface-correction-counts">—</strong><p class="hint">Last accepted substep · unique across both correction passes</p></div>
+        <div id="interface-correction-volume-telemetry" hidden><span>Correction-only Δvolume</span><strong id="interface-correction-volume">—</strong><p class="hint">Signed sum across both passes · not total interface drift</p></div>
+        <p id="interface-methods" class="hint">Interface-method diagnostics not reported.</p>
+        <p id="interface-correction-description" class="hint" hidden>Particle-corrected level set: escaped positive/negative geometric tracers change the interface locally, not by rebuilding the whole field from material markers. They add no material mass. The separate pinned Eikonal distance maintenance preserves zero cuts.</p>
+        <p class="hint">Solver coefficients and reported interface diagnostics, not display smoothing. Surface energy is not a conservation certificate; air films and noncoalescing bounce are not resolved.</p>
+      </div>
+    </section>
+    <footer class="footnote">SI units. Colors encode numerical fields, not photographs. <span id="freshness">No frame received.</span></footer>
+  </main>
+  <dialog id="access-dialog"><form id="access-form"><p class="eyebrow">PRIVATE SPARK</p><h2>Connect to your studio</h2><label>Access token<input id="access-token" type="password" required autocomplete="off" /></label><p id="access-error" role="alert"></p><button class="primary">Connect</button></form></dialog>
+  <script type="module" src="/lab/app.mjs"></script>
+</body>
+</html>

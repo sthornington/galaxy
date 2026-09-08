@@ -30,6 +30,11 @@ struct SimCudaDiagnostics {
   double kinetic_energy;
   double estimated_potential_energy;
   double total_momentum[3];
+  std::uint32_t required_substeps;
+  std::uint32_t selected_substeps;
+  std::uint64_t timestep_limited_steps;
+  // bit 0: synchronized velocities; bit 1: current potential is available.
+  std::uint32_t diagnostics_flags;
 };
 
 struct SimCudaCreateParams {
@@ -58,6 +63,8 @@ int sim_cuda_create(const SimCudaCreateParams* params,
                     std::size_t error_buffer_len);
 
 int sim_cuda_destroy(void* handle);
+int sim_cuda_diagnostics(void* handle, SimCudaDiagnostics* diagnostics,
+                         char* error_buffer, std::size_t error_buffer_len);
 
 int sim_cuda_step(void* handle,
                   std::uint32_t requested_substeps,
@@ -97,5 +104,13 @@ int sim_cuda_copy_particles(void* handle,
                             std::uint64_t particle_capacity,
                             char* error_buffer,
                             std::size_t error_buffer_len);
+
+int sim_cuda_checkpoint(void* handle, unsigned char** out_bytes, std::size_t* out_len,
+                         char* error_buffer, std::size_t error_buffer_len);
+void sim_cuda_free_checkpoint(unsigned char* bytes);
+int sim_cuda_restore_checkpoint(const SimCudaCreateParams* params,
+                                 const unsigned char* bytes, std::size_t size,
+                                 void** out_handle, SimCudaDiagnostics* diagnostics,
+                                 char* error_buffer, std::size_t error_buffer_len);
 
 }

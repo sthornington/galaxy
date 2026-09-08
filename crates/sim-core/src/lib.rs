@@ -6,12 +6,13 @@ pub mod preview;
 pub mod snapshot;
 
 pub use config::{
-    GalaxyConfig, GalaxyInitialProfile, GravityConfig, ObserverEffectsConfig, PreviewConfig,
-    RelativityConfig, SimulationConfig, SmbhConfig, SnapshotConfig, TimeIntegrationConfig, GasConfig,
+    GalaxyConfig, GalaxyInitialProfile, GasConfig, GravityConfig, MAX_MESH_CELLS, MAX_PARTICLES,
+    MAX_PREVIEW_PARTICLES, ObserverEffectsConfig, PreviewConfig, RelativityConfig,
+    SimulationConfig, SmbhConfig, SnapshotConfig, TimeIntegrationConfig,
 };
 pub use init::{
-    InitialConditionError, InitialConditions, Particle, ParticleComponent, generate_analytic_galaxy,
-    validate_particle_count,
+    InitialConditionError, InitialConditions, Particle, ParticleComponent,
+    generate_analytic_galaxy, validate_particle_count,
 };
 pub use math::{GRAV_CONST_KPC_KMS2_PER_MSUN, Vec3};
 pub use preset::{MergerPreset, built_in_presets};
@@ -248,7 +249,10 @@ mod tests {
                 .iter()
                 .filter(|particle| {
                     particle.galaxy_index == galaxy_index as u32
-                        && !matches!(particle.component, ParticleComponent::Halo | ParticleComponent::Smbh)
+                        && !matches!(
+                            particle.component,
+                            ParticleComponent::Halo | ParticleComponent::Smbh
+                        )
                 })
                 .map(|particle| (particle.position_kpc - origin).length())
                 .fold(0.0_f64, f64::max);
@@ -289,10 +293,16 @@ mod tests {
 
             center_of_mass = center_of_mass / total_mass.max(1.0);
             center_velocity = center_velocity / total_mass.max(1.0);
-            let target_position =
-                Vec3::new(galaxy.position_kpc[0], galaxy.position_kpc[1], galaxy.position_kpc[2]);
-            let target_velocity =
-                Vec3::new(galaxy.velocity_kms[0], galaxy.velocity_kms[1], galaxy.velocity_kms[2]);
+            let target_position = Vec3::new(
+                galaxy.position_kpc[0],
+                galaxy.position_kpc[1],
+                galaxy.position_kpc[2],
+            );
+            let target_velocity = Vec3::new(
+                galaxy.velocity_kms[0],
+                galaxy.velocity_kms[1],
+                galaxy.velocity_kms[2],
+            );
 
             assert!(
                 (center_of_mass - target_position).length() < 1.0e-2,
@@ -316,21 +326,35 @@ mod tests {
         let m1 = galaxies[0].halo_mass_msun
             + galaxies[0].disk_mass_msun
             + galaxies[0].bulge_mass_msun
+            + galaxies[0].gas_mass_msun
             + galaxies[0].smbh.mass_msun;
         let m2 = galaxies[1].halo_mass_msun
             + galaxies[1].disk_mass_msun
             + galaxies[1].bulge_mass_msun
+            + galaxies[1].gas_mass_msun
             + galaxies[1].smbh.mass_msun;
         let total_mass = m1 + m2;
 
-        let position1 =
-            Vec3::new(galaxies[0].position_kpc[0], galaxies[0].position_kpc[1], galaxies[0].position_kpc[2]);
-        let position2 =
-            Vec3::new(galaxies[1].position_kpc[0], galaxies[1].position_kpc[1], galaxies[1].position_kpc[2]);
-        let velocity1 =
-            Vec3::new(galaxies[0].velocity_kms[0], galaxies[0].velocity_kms[1], galaxies[0].velocity_kms[2]);
-        let velocity2 =
-            Vec3::new(galaxies[1].velocity_kms[0], galaxies[1].velocity_kms[1], galaxies[1].velocity_kms[2]);
+        let position1 = Vec3::new(
+            galaxies[0].position_kpc[0],
+            galaxies[0].position_kpc[1],
+            galaxies[0].position_kpc[2],
+        );
+        let position2 = Vec3::new(
+            galaxies[1].position_kpc[0],
+            galaxies[1].position_kpc[1],
+            galaxies[1].position_kpc[2],
+        );
+        let velocity1 = Vec3::new(
+            galaxies[0].velocity_kms[0],
+            galaxies[0].velocity_kms[1],
+            galaxies[0].velocity_kms[2],
+        );
+        let velocity2 = Vec3::new(
+            galaxies[1].velocity_kms[0],
+            galaxies[1].velocity_kms[1],
+            galaxies[1].velocity_kms[2],
+        );
 
         let barycenter = (position1 * m1 + position2 * m2) / total_mass;
         let baryvelocity = (velocity1 * m1 + velocity2 * m2) / total_mass;
@@ -340,12 +364,18 @@ mod tests {
         let specific_orbital_energy =
             0.5 * relative_speed * relative_speed - 4.300_91e-6 * total_mass / separation;
 
-        assert!(barycenter.length() < 1.0e-6, "orbit should be centered on the barycenter");
+        assert!(
+            barycenter.length() < 1.0e-6,
+            "orbit should be centered on the barycenter"
+        );
         assert!(
             baryvelocity.length() < 1.0e-6,
             "orbit should start with zero net linear momentum"
         );
-        assert!(specific_orbital_energy < 0.0, "major merger should start on a bound orbit");
+        assert!(
+            specific_orbital_energy < 0.0,
+            "major merger should start on a bound orbit"
+        );
         assert!(
             relative_speed < local_escape_speed,
             "major merger should start below local escape speed"
@@ -396,8 +426,7 @@ mod tests {
         let (_manifest, loaded_snapshot) = load_particle_snapshot(&manifest_path).unwrap();
         assert_eq!(loaded_snapshot.len(), snapshot_particles.len());
 
-        preset.config.galaxies[0].equilibrium_snapshot =
-            Some(manifest_path.display().to_string());
+        preset.config.galaxies[0].equilibrium_snapshot = Some(manifest_path.display().to_string());
         let initial_conditions = InitialConditions::generate(&preset.config, 42).unwrap();
         assert_eq!(initial_conditions.particles.len(), snapshot_particles.len());
 
@@ -440,6 +469,7 @@ mod tests {
             kinetic_energy: 12.5,
             estimated_potential_energy: -27.0,
             total_momentum: Vec3::new(1.0, -2.0, 3.5),
+            ..Diagnostics::default()
         };
         let particles = vec![
             PreviewPacketParticle {
@@ -461,7 +491,10 @@ mod tests {
         let decoded = decode_preview_packet(&bytes).unwrap();
 
         assert_eq!(decoded.sim_time_myr, diagnostics.sim_time_myr);
-        assert_eq!(decoded.diagnostics.particle_count, diagnostics.particle_count);
+        assert_eq!(
+            decoded.diagnostics.particle_count,
+            diagnostics.particle_count
+        );
         assert_eq!(decoded.diagnostics.preview_count, diagnostics.preview_count);
         assert_eq!(decoded.particles.len(), particles.len());
         assert_eq!(decoded.particles[0].position_kpc, particles[0].position_kpc);

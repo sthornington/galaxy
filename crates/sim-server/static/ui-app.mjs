@@ -1,9 +1,13 @@
+import { DEFAULT_PREVIEW_BUDGET, MAX_PREVIEW_BUDGET, isNewFrame } from './viewer-shared.mjs';
+import { createObservatoryTools } from './observatory-tools.mjs';
+
 export function createUiApp({
   document,
   window,
   fetchImpl = fetch,
   WebSocketImpl = WebSocket,
   tryBootRustViewer,
+  shutdownViewers = () => {},
   setIntervalImpl = setInterval,
   clearIntervalImpl = clearInterval,
 }) {
@@ -26,6 +30,8 @@ export function createUiApp({
     budgetSlider: document.getElementById("budget-slider"),
     budgetLabel: document.getElementById("budget-label"),
     styleSelect: document.getElementById("style-select"),
+    stage: document.getElementById('stage'),
+    qualitySelect: document.getElementById('quality-select'),
   };
   const context = nodes.canvas.getContext("2d");
   const camera = {
@@ -55,6 +61,7 @@ export function createUiApp({
     typeof window.requestAnimationFrame === "function"
       ? window.requestAnimationFrame.bind(window)
       : (callback) => globalThis.setTimeout(() => callback(Date.now()), 16);
+  const cancelAnimationFrameImpl = window.cancelAnimationFrame?.bind(window) ?? globalThis.clearTimeout;
 
   function clamp(value, min, max) {
     return Math.min(max, Math.max(min, value));
@@ -68,8 +75,10 @@ export function createUiApp({
 
   function isLuminous(particle) {
     const component = componentOf(particle);
-    return component !== 0 && component !== 3;
+    return component !== 0 && (componentMask & (1 << component)) !== 0;
   }
+  let componentMask = 62;
+  let fieldColorMode = 0;
 
   function normalize3([x, y, z]) {
     const length = Math.hypot(x, y, z);
@@ -143,7 +152,7 @@ export function createUiApp({
 
   function projectPoint(position, width, height) {
     const fov = Math.PI / 4;
-    const { cameraPosition, forward, right, up } = getCameraBasis();
+    const { cameraPosition, forward, right, up } = frameBasis ?? getCameraBasis();
     const relative = [
       position[0] - cameraPosition[0],
       position[1] - cameraPosition[1],
@@ -200,8 +209,13 @@ export function createUiApp({
     const component = componentOf(particle);
     const massMsun = Math.max(1, particle.mass_msun ?? 1);
     const massBias = clamp((Math.log10(massMsun) - 4.2) / 1.6, 0, 1);
-    if (component === 3 || component === 0) {
+    if (component === 0) {
       return null;
+    }
+    if (component === 3) return [0.35, 0.9, 1];
+    if (component === 4) {
+      const density = clamp((Math.log10(massMsun) - 6.4) * 0.36, 0, 1);
+      return mixColor([0.2, 0.42, 0.6], [1, 0.52, 0.62], density);
     }
     if (component === 2) {
       return mixColor([1.0, 0.82, 0.68], [1.0, 0.93, 0.82], 0.35 + 0.2 * massBias);
@@ -239,7 +253,9 @@ export function createUiApp({
       1.8,
     );
     const renderLuminosity = Math.pow(luminosity, 0.58);
-    const color = applyDopplerShift(baseColor, projected.radialVelocityKms);
+    const color = fieldColorMode === 1
+      ? mixColor([0.2, 0.48, 1], [1, 0.3, 0.12], clamp(projected.radialVelocityKms / 350, -1, 1) * 0.5 + 0.5)
+      : baseColor;
     const sizeScale = Math.pow(projected.perspective, 1.18);
     const alphaScale = Math.pow(projected.perspective, 0.92);
 
@@ -252,6 +268,7 @@ export function createUiApp({
       glowAlpha: clamp(0.0032 * renderLuminosity * alphaScale, 0.0012, 0.012),
       coreAlpha: clamp(0.072 * renderLuminosity * alphaScale, 0.012, 0.18),
       color,
+      marker: componentOf(particle) === 3,
     };
   }
 
@@ -259,12 +276,21 @@ export function createUiApp({
   let frameSocket = null;
   let sessionPoll = null;
   let attachGeneration = 0;
+  let attachAbort = null;
+  let activeTier = null;
+  let rendererBooting = false;
+  let pendingInitialization = false;
+  let creatingSession = null;
+  let latestSummary = null;
+  let savedSimTime = null;
+  let checkpointPending = false;
+  let budgetSocket = null;
 
-  const PREVIEW_BUDGETS = { webgpu: 4_194_304, webgl: 4_194_304, wasm: 32_768, json: 12_288 };
+  const PREVIEW_BUDGETS = { webgpu: DEFAULT_PREVIEW_BUDGET, webgl: DEFAULT_PREVIEW_BUDGET, wasm: 16_384, json: 12_288 };
   const BUDGET_STORAGE_KEY = "galaxy-preview-budget";
 
-  // The slider works in log2 space (2^15 .. 2^22); the top stop means "all
-  // particles" (the server clamps the budget to the visible count).
+  // The slider works in log2 space (2^14 .. 2^21). The server clamps the
+  // requested sample to the available visible particles.
   function sliderToBudget(sliderValue) {
     return Math.round(2 ** Number(sliderValue));
   }
@@ -272,7 +298,7 @@ export function createUiApp({
   function storedWebglBudget() {
     try {
       const raw = Number(window.localStorage?.getItem(BUDGET_STORAGE_KEY));
-      if (Number.isFinite(raw) && raw >= 2 ** 15 && raw <= 2 ** 22) {
+      if (Number.isFinite(raw) && raw >= 2 ** 14 && raw <= MAX_PREVIEW_BUDGET) {
         return raw;
       }
     } catch {
@@ -282,10 +308,11 @@ export function createUiApp({
   }
 
   function formatBudget(budget) {
-    return budget >= PREVIEW_BUDGETS.webgl ? "all" : budget.toLocaleString();
+    return budget.toLocaleString();
   }
 
   function syncBudgetSlider(budget) {
+    if (nodes.qualitySelect) nodes.qualitySelect.value = [131072, 524288, 1048576, 2097152].includes(budget) ? String(budget) : '';
     if (!nodes.budgetSlider) {
       return;
     }
@@ -308,21 +335,32 @@ export function createUiApp({
   // used when the attach falls back to a renderer that cannot sustain the
   // WebGL-sized stream.
   function sendPreviewBudget(sessionId, particleBudget) {
+    closeBudgetSocket();
+    const generation = attachGeneration;
     try {
       const scheme = window.location.protocol === "https:" ? "wss" : "ws";
       const socket = new WebSocketImpl(
         `${scheme}://${window.location.host}/ws/control/${sessionId}`
       );
+      budgetSocket = socket;
       socket.onopen = () => {
-        socket.send(
-          JSON.stringify({ kind: "set_preview_budget", particle_budget: particleBudget })
-        );
-        socket.close();
+        if (budgetSocket !== socket) { socket.close(); return; }
+        if (generation === attachGeneration && activeSessionId === sessionId) {
+          socket.send(JSON.stringify({ kind: "set_preview_budget", particle_budget: particleBudget }));
+        }
+        closeBudgetSocket();
       };
-      socket.onerror = () => {};
+      socket.onerror = () => { if (budgetSocket === socket) closeBudgetSocket(); };
     } catch {
       // Best effort; oversized frames still render, just slowly.
     }
+  }
+
+  function closeBudgetSocket() {
+    if (!budgetSocket) return;
+    const socket = budgetSocket; budgetSocket = null;
+    socket.onopen = socket.onerror = null;
+    socket.close();
   }
 
   async function fetchJson(path, options = {}) {
@@ -332,13 +370,16 @@ export function createUiApp({
     });
     if (!response.ok) {
       const payload = await response.json().catch(() => ({}));
-      throw new Error(payload.error ?? `Request failed: ${response.status}`);
+      const error = new Error(payload.error ?? `Request failed: ${response.status}`);
+      error.status = response.status;
+      throw error;
     }
     return response.json();
   }
 
   function updateSessionStats(session) {
-    activeSessionId = session.id;
+    if (activeSessionId !== session.id) return;
+    latestSummary = session;
     nodes.sessionId.textContent = session.id;
     nodes.sessionState.textContent = session.state;
     nodes.simTime.textContent = `${session.sim_time_myr.toFixed(2)} Myr`;
@@ -346,12 +387,37 @@ export function createUiApp({
     nodes.particleCount.textContent = session.particle_count.toLocaleString();
     nodes.previewCount.textContent =
       session.diagnostics.preview_count.toLocaleString();
+    // Use authoritative REST diagnostics. Packed stream frames do not carry
+    // timestep-cap counters and must never clear this warning.
+    const notice = document.getElementById('physics-notice');
+    if (notice) {
+      const { required_substeps = 0, selected_substeps = 0, timestep_limited_steps = 0 } = session.diagnostics;
+      notice.hidden = timestep_limited_steps === 0;
+      const current = required_substeps > selected_substeps
+        ? `Timestep limit: ${required_substeps} substeps required, ${selected_substeps} selected.`
+        : 'The timestep limit was reached earlier in this run.';
+      notice.textContent = notice.hidden ? '' : `${current} ${timestep_limited_steps.toLocaleString()} limited steps. For better accuracy, use a smaller base_timestep_myr or a larger max_substeps in the advanced simulation configuration.`;
+    }
+    nodes.sessionState.dataset.state = session.state;
+    const busy = session.state === 'initializing';
+    nodes.pause.disabled = busy || session.state !== 'running';
+    nodes.resume.disabled = busy || session.state !== 'paused';
+    nodes.step.disabled = busy || session.state !== 'paused';
+    nodes.stop.disabled = session.state === 'stopped';
+    nodes.snapshot.disabled = busy || session.state === 'stopped' || checkpointPending;
+    for (const id of ['screenshot-btn', 'record-btn']) {
+      const button = document.getElementById(id);
+      if (button) button.disabled = busy || session.state === 'stopped' || !activeTier;
+    }
+    if (session.last_error) nodes.viewerStatus.textContent = session.last_error;
   }
 
   function closeFrameSocket() {
     if (frameSocket) {
-      frameSocket.close();
+      const socket = frameSocket;
       frameSocket = null;
+      socket.onmessage = socket.onclose = socket.onerror = null;
+      socket.close();
     }
   }
 
@@ -366,26 +432,48 @@ export function createUiApp({
     activeSessionId = null;
     nodes.sessionId.textContent = sessionId ?? "none";
     nodes.sessionState.textContent = "stopped";
+    nodes.sessionState.dataset.state = 'stopped';
+    for (const button of [nodes.resume, nodes.pause, nodes.step, nodes.stop, nodes.snapshot,
+      document.getElementById('screenshot-btn'), document.getElementById('record-btn')]) {
+      if (button) button.disabled = true;
+    }
   }
 
   async function refreshSessionSummary(sessionId = activeSessionId) {
     if (!sessionId) {
       return null;
     }
+    const generation = attachGeneration;
     const session = await fetchJson(`/api/session/${sessionId}`);
+    if (generation !== attachGeneration || activeSessionId !== sessionId) return null;
     updateSessionStats(session);
+    if (pendingInitialization && session.state !== 'initializing') {
+      pendingInitialization = false;
+      if (session.state === 'paused' || session.state === 'running') void attachToSession(session);
+    }
+    if (session.state === 'stopped' || session.state === 'failed') {
+      stopSessionPolling();
+      shutdownViewers();
+      closeFrameSocket();
+      nodes.viewerStatus.textContent = session.last_error ?? 'Session stopped.';
+    }
     return session;
   }
 
   function startSessionPolling(sessionId) {
     stopSessionPolling();
     let consecutiveFailures = 0;
+    let inFlight = false;
+    const generation = attachGeneration;
     sessionPoll = setIntervalImpl(() => {
+      if (inFlight || document.hidden || generation !== attachGeneration || activeSessionId !== sessionId) return;
+      inFlight = true;
       refreshSessionSummary(sessionId)
         .then(() => {
           consecutiveFailures = 0;
         })
         .catch((error) => {
+          if (generation !== attachGeneration || activeSessionId !== sessionId) return;
           consecutiveFailures += 1;
           nodes.viewerStatus.textContent = error.message;
           // A vanished session (or persistent failure) should not be polled
@@ -396,7 +484,7 @@ export function createUiApp({
           ) {
             stopSessionPolling();
           }
-        });
+        }).finally(() => { inFlight = false; });
     }, 500);
     return sessionPoll;
   }
@@ -406,6 +494,7 @@ export function createUiApp({
   // full preview budgets.
   const spriteCache = new Map();
   const SPRITE_SIZE = 32;
+  let frameBasis = null;
 
   function particleSprite(r, g, b) {
     const key = (r << 16) | (g << 8) | b;
@@ -437,7 +526,9 @@ export function createUiApp({
   }
 
   function drawFrameInternal(frameA, frameB = null, alpha = 1) {
+    frameBasis = getCameraBasis();
     const targetFrame = frameB ?? frameA;
+    if (nodes.stage) nodes.stage.dataset.state = 'ready';
     camera.lastFrame = targetFrame;
     const width = nodes.canvas.width;
     const height = nodes.canvas.height;
@@ -470,11 +561,15 @@ export function createUiApp({
       }
     }
 
-    stellarProjected.sort((left, right) => right.depth - left.depth);
     context.globalCompositeOperation = "lighter";
 
     const canDrawSprites = typeof context.drawImage === "function";
     for (const point of stellarProjected) {
+      if (point.marker) {
+        context.beginPath(); context.strokeStyle = 'rgba(110, 220, 255, 0.9)'; context.lineWidth = 1.5;
+        context.arc(point.x, point.y, 7, 0, Math.PI * 2); context.stroke();
+        continue;
+      }
       const [r, g, b] = point.color;
       // Quantize to 16 levels per channel so the sprite cache stays small.
       const red = Math.floor(r * 15) * 17;
@@ -515,6 +610,7 @@ export function createUiApp({
       drawXyPlaneGrid(width, height);
     }
     drawOriginAxes(width, height);
+    frameBasis = null;
   }
 
   function drawFrame(frame) {
@@ -549,7 +645,7 @@ export function createUiApp({
 
   function renderLatestFrame(now = window.performance?.now?.() ?? Date.now()) {
     renderState.rafHandle = null;
-    if (!renderState.targetFrame) {
+    if (!renderState.targetFrame || document.hidden) {
       return;
     }
     if (!renderState.previousFrame) {
@@ -568,13 +664,8 @@ export function createUiApp({
   }
 
   function queueFrame(frame) {
-    if (
-      renderState.targetFrame &&
-      Number.isFinite(renderState.targetFrame.sim_time_myr) &&
-      Number.isFinite(frame.sim_time_myr) &&
-      frame.sim_time_myr <= renderState.targetFrame.sim_time_myr + 1e-9
-    ) {
-      return;
+    if (!isNewFrame(renderState.targetFrame, frame)) {
+      return false;
     }
     updateSceneBounds(frame);
     camera.lastFrame = frame;
@@ -582,7 +673,9 @@ export function createUiApp({
     // preview budget is unchanged between frames.
     if (
       renderState.targetFrame &&
-      renderState.targetFrame.particles.length === frame.particles.length
+      renderState.targetFrame.particles.length === frame.particles.length &&
+      renderState.targetFrame.sampling_generation === frame.sampling_generation &&
+      renderState.targetFrame.sim_time_myr < frame.sim_time_myr
     ) {
       renderState.previousFrame = renderState.targetFrame;
     } else {
@@ -590,10 +683,23 @@ export function createUiApp({
     }
     renderState.targetFrame = frame;
     renderState.blendStartMs = window.performance?.now?.() ?? Date.now();
-    renderLatestFrame(renderState.blendStartMs);
-    if (renderState.rafHandle === null) {
+    if (renderState.rafHandle === null && !document.hidden) {
       renderState.rafHandle = requestAnimationFrameImpl(renderLatestFrame);
     }
+    return true;
+  }
+
+  function resetJsonViewer() {
+    if (renderState.rafHandle !== null) cancelAnimationFrameImpl(renderState.rafHandle);
+    renderState.rafHandle = null;
+    renderState.previousFrame = renderState.targetFrame = null;
+    camera.lastFrame = null;
+    camera.autoFrame = true;
+    camera.dragging = false;
+    camera.yaw = 0.4; camera.pitch = 0.9; camera.distanceScale = 1.2;
+    camera.focusX = camera.focusY = camera.focusZ = 0;
+    if (nodes.stage) nodes.stage.dataset.state = 'empty';
+    context.clearRect(0, 0, nodes.canvas.width, nodes.canvas.height);
   }
 
   function niceGridSpacing(target) {
@@ -698,6 +804,8 @@ export function createUiApp({
   }
 
   function redrawFrame() {
+    if (renderState.rafHandle !== null) cancelAnimationFrameImpl(renderState.rafHandle);
+    renderState.rafHandle = null;
     if (renderState.targetFrame) {
       renderLatestFrame(window.performance?.now?.() ?? Date.now());
     } else if (camera.lastFrame) {
@@ -843,11 +951,16 @@ export function createUiApp({
     };
     socket.onerror = () => {};
     socket.onmessage = (event) => {
-      const frame = JSON.parse(event.data);
-      queueFrame(frame);
+      if (frameSocket !== socket || activeSessionId !== sessionId) return;
+      let frame;
+      try { frame = JSON.parse(event.data); if (!Array.isArray(frame.particles)) return; }
+      catch { nodes.viewerStatus.textContent = 'Preview data was interrupted; reconnecting…'; socket.close(); return; }
+      if (!queueFrame(frame)) return;
       nodes.previewCount.textContent =
         frame.diagnostics.preview_count.toLocaleString();
       nodes.simTime.textContent = `${frame.sim_time_myr.toFixed(2)} Myr`;
+      const rendered = document.getElementById('rendered-count');
+      if (rendered) rendered.textContent = frame.particles.length.toLocaleString();
     };
     return socket;
   }
@@ -879,17 +992,44 @@ export function createUiApp({
     }
   }
 
-  async function attachToSession(session) {
+  async function attachToSession(session, options = {}) {
     // A second Launch while the viewer boot below is still awaiting must win;
     // the stale attach would otherwise clobber the new session's socket.
     const generation = ++attachGeneration;
+    if (activeSessionId !== session.id) savedSimTime = null;
+    observatoryTools.stopRecording();
+    closeBudgetSocket();
+    attachAbort?.abort();
+    attachAbort = new AbortController();
+    stopSessionPolling();
+    shutdownViewers();
+    resetJsonViewer();
+    rateSample = null; rateEma = 0;
+    activeTier = null;
+    activeSessionId = session.id;
     updateSessionStats(session);
     closeFrameSocket();
-    const tier = await tryBootRustViewer(session.id);
+    pendingInitialization = session.state === 'initializing';
+    if (pendingInitialization) {
+      nodes.viewerStatus.textContent = 'Preparing your galaxies on Spark…';
+      startSessionPolling(session.id);
+      return session;
+    }
+    rendererBooting = true;
+    nodes.viewerStatus.textContent = 'Connecting the observatory…';
+    const tier = await tryBootRustViewer(session.id, { signal: attachAbort.signal, ...options });
     if (generation !== attachGeneration) {
       return session;
     }
+    rendererBooting = false;
+    activeTier = tier || 'json';
+    updateSessionStats(session);
+    syncFieldControls();
+    const rendererLabel = document.getElementById('renderer-label');
+    if (rendererLabel && activeTier === 'json') rendererLabel.textContent = 'Canvas';
+    if (rendererLabel && activeTier === 'wasm') rendererLabel.textContent = 'Canvas · WASM';
     if (tier) {
+      if (nodes.stage) nodes.stage.dataset.state = 'ready';
       startSessionPolling(session.id);
       // Converge the session's preview budget to the active tier's budget in
       // BOTH directions: a session demoted to 32k by one slow/failed attach
@@ -904,18 +1044,18 @@ export function createUiApp({
       }
       const tierLabel =
         tier === "webgpu"
-          ? "WebGPU renderer (HDR)"
+          ? "WebGPU"
           : tier === "webgl"
-            ? "WebGL renderer"
-            : "Rust/WASM viewer";
+            ? "WebGL"
+            : "Canvas · WASM";
       nodes.viewerStatus.textContent =
-        `Streaming binary preview frames into the ${tierLabel} ` +
-        `(${desiredBudget.toLocaleString()} sampled particles).`;
+        `${tierLabel} · Connected to Spark`;
       return session;
     }
     if (session.preview_particle_budget !== PREVIEW_BUDGETS.json) {
       sendPreviewBudget(session.id, PREVIEW_BUDGETS.json);
     }
+    syncBudgetSlider(PREVIEW_BUDGETS.json);
     openFrameSocket(session.id);
     return session;
   }
@@ -946,9 +1086,7 @@ export function createUiApp({
   let budgetSendTimer = null;
   function onBudgetSliderInput() {
     const budget = sliderToBudget(nodes.budgetSlider.value);
-    if (nodes.budgetLabel) {
-      nodes.budgetLabel.textContent = formatBudget(budget);
-    }
+    syncBudgetSlider(budget);
     try {
       window.localStorage?.setItem(BUDGET_STORAGE_KEY, String(budget));
     } catch {
@@ -957,6 +1095,8 @@ export function createUiApp({
     if (!activeSessionId) {
       return;
     }
+    const sessionId = activeSessionId;
+    const generation = attachGeneration;
     // Debounce: dragging emits a burst of input events, the sim only needs
     // the final value (each change re-captures a preview frame).
     if (budgetSendTimer !== null) {
@@ -965,7 +1105,7 @@ export function createUiApp({
     budgetSendTimer = setIntervalImpl(() => {
       clearIntervalImpl(budgetSendTimer);
       budgetSendTimer = null;
-      sendPreviewBudget(activeSessionId, budget);
+      if (activeSessionId === sessionId && generation === attachGeneration) sendPreviewBudget(sessionId, budget);
     }, 250);
   }
   nodes.budgetSlider?.addEventListener?.("input", onBudgetSliderInput);
@@ -975,21 +1115,41 @@ export function createUiApp({
       return null;
     }
     const sessionId = activeSessionId;
+    observatoryTools.stopRecording();
+    const generation = ++attachGeneration;
+    attachAbort?.abort();
+    closeBudgetSocket();
+    shutdownViewers();
+    resetJsonViewer();
+    activeTier = null; rendererBooting = false; pendingInitialization = false;
     stopSessionPolling();
     closeFrameSocket();
-    const session = await fetchJson(`/api/session/${sessionId}/stop`, {
-      method: "POST",
-      body: JSON.stringify({}),
-    });
-    clearActiveSession(session.id);
-    nodes.viewerStatus.textContent = `Stopped session ${session.id}.`;
+    let session;
+    try {
+      session = await fetchJson(`/api/session/${sessionId}/stop`, { method: 'POST', body: '{}' });
+    } catch (error) {
+      if (generation === attachGeneration && activeSessionId === sessionId && latestSummary) await attachToSession(latestSummary);
+      throw error;
+    }
+    if (generation === attachGeneration && activeSessionId === sessionId) {
+      clearActiveSession(session.id);
+      nodes.viewerStatus.textContent = 'Session stopped. Choose a scene to begin again.';
+    }
     return session;
   }
 
-  async function createSession(presetId) {
+  function createSession(presetId) {
+    if (creatingSession) return creatingSession;
+    creatingSession = createSessionOnce(presetId).finally(() => { creatingSession = null; });
+    return creatingSession;
+  }
+
+  async function createSessionOnce(presetId) {
+    if (activeSessionId && !confirmReplacement('open another scene')) return null;
     nodes.viewerStatus.textContent = "Creating session on the GPU backend...";
+    document.body?.classList?.remove('scenes-open');
     if (activeSessionId) {
-      await stopActiveSession().catch(() => null);
+      await stopActiveSession();
     }
     const session = await fetchJson("/api/session", {
       method: "POST",
@@ -1012,11 +1172,22 @@ export function createUiApp({
     if (action === "stop") {
       return stopActiveSession();
     }
-    const session = await fetchJson(`/api/session/${activeSessionId}/${action}`, {
+    const sessionId = activeSessionId;
+    const generation = attachGeneration;
+    const session = await fetchJson(`/api/session/${sessionId}/${action}`, {
       method: "POST",
       body: JSON.stringify(payload),
     });
-    updateSessionStats(session);
+    if (sessionId === activeSessionId && generation === attachGeneration) {
+      updateSessionStats(session);
+      if (action === 'snapshot') {
+        savedSimTime = session.sim_time_myr;
+        nodes.viewerStatus.textContent = 'Checkpoint saved on Spark.';
+        const message = document.getElementById('capture-status');
+        if (message) message.textContent = 'Checkpoint saved.';
+      }
+      if (action === 'snapshot') void observatoryTools.refreshHistory();
+    }
     return session;
   }
 
@@ -1038,7 +1209,7 @@ export function createUiApp({
     meta.appendChild(galaxyCount);
     const button = document.createElement("button");
     button.dataset.preset = preset.id;
-    button.textContent = "Launch";
+    button.textContent = 'Open scene';
     button.addEventListener("click", () => {
       createSession(preset.id).catch((error) => {
         nodes.viewerStatus.textContent = error.message;
@@ -1055,6 +1226,11 @@ export function createUiApp({
   async function loadPresets() {
     nodes.presetList.innerHTML = "";
     const presets = await fetchJson("/api/presets");
+    const featured = ['major-merger-debug', 'major-merger', 'isolated-spiral', 'm51-whirlpool', 'm31-andromeda', 'minor-merger'];
+    presets.sort((a, b) => {
+      const rank = id => featured.includes(id) ? featured.indexOf(id) : id.includes('debug') ? 100 : 20;
+      return rank(a.id) - rank(b.id);
+    });
     for (const preset of presets) {
       nodes.presetList.appendChild(buildPresetCard(preset));
     }
@@ -1063,7 +1239,7 @@ export function createUiApp({
 
   async function restoreLatestSession() {
     const sessions = await fetchJson("/api/sessions");
-    const session = sessions[0] ?? null;
+    const session = sessions.find(item => item.state !== 'stopped' && item.state !== 'failed') ?? null;
     if (!session) {
       return null;
     }
@@ -1084,12 +1260,75 @@ export function createUiApp({
     nodes.pause.addEventListener("click", () => control("pause").catch(reportControlError));
     nodes.resume.addEventListener("click", () => control("resume").catch(reportControlError));
     nodes.stop.addEventListener("click", () => control("stop").catch(reportControlError));
-    nodes.snapshot.addEventListener("click", () =>
-      control("snapshot").catch(reportControlError)
-    );
+    nodes.snapshot.addEventListener('click', async () => {
+      if (checkpointPending || !activeSessionId) return;
+      checkpointPending = true; nodes.snapshot.disabled = true; nodes.snapshot.textContent = 'Saving…';
+      try { await control('snapshot'); } catch (error) { reportControlError(error); }
+      finally {
+        checkpointPending = false; nodes.snapshot.textContent = 'Save checkpoint';
+        if (latestSummary) updateSessionStats(latestSummary);
+      }
+    });
     nodes.step.addEventListener("click", () =>
       control("step", { substeps: 1 }).catch(reportControlError)
     );
+    nodes.qualitySelect?.addEventListener('change', () => {
+      syncBudgetSlider(Number(nodes.qualitySelect.value));
+      onBudgetSliderInput();
+    });
+    for (const node of document.querySelectorAll?.('[data-component], #field-select') ?? []) node.addEventListener('change', syncFieldControls);
+    document.getElementById('toggle-scenes')?.addEventListener('click', () => document.body.classList.toggle('scenes-open'));
+    const fullscreen = () => {
+      if (document.fullscreenElement) void document.exitFullscreen?.();
+      else void document.querySelector?.('.panel-view')?.requestFullscreen?.().catch?.(() => {});
+    };
+    document.getElementById('fullscreen-btn')?.addEventListener('click', fullscreen);
+    for (const button of document.querySelectorAll?.('[data-camera]') ?? []) {
+      button.addEventListener('click', () => {
+        const view = button.dataset.camera;
+        window.dispatchEvent(new CustomEvent('galaxy-camera', { detail: { view } }));
+        if (activeTier === 'json') {
+          camera.yaw = view === 'edge' ? Math.PI / 2 : 0.4;
+          camera.pitch = view === 'top' ? 1.45 : view === 'edge' ? 0.02 : 0.9;
+          if (view === 'reset' && camera.lastFrame) { camera.distanceScale = 1.2; updateSceneBounds(camera.lastFrame, true); }
+          redrawFrame();
+        }
+      });
+    }
+    window.addEventListener?.('keydown', event => {
+      if (event.ctrlKey || event.metaKey || event.altKey || ['INPUT', 'SELECT', 'TEXTAREA', 'BUTTON'].includes(event.target?.tagName)) return;
+      if (event.key === 'f' || event.key === 'F') { event.preventDefault(); fullscreen(); }
+      if (event.code === 'Space' && latestSummary && ['running', 'paused'].includes(latestSummary.state)) {
+        event.preventDefault();
+        void control(latestSummary.state === 'running' ? 'pause' : 'resume').catch(reportControlError);
+      }
+    });
+  }
+
+  function syncFieldControls() {
+    for (const node of [nodes.qualitySelect, nodes.budgetSlider]) {
+      if (node) {
+        node.disabled = activeTier === 'wasm' || activeTier === 'json';
+        node.title = node.disabled ? 'The compatibility renderer uses a bounded stream sample.' : '';
+      }
+    }
+    const controls = document.querySelectorAll?.('[data-component]') ?? [];
+    if (controls.length) {
+      componentMask = 0;
+      for (const node of controls) {
+        if (node.checked) componentMask |= { stars: 38, gas: 16, smbh: 8 }[node.dataset.component];
+        node.disabled = activeTier === 'wasm';
+      }
+    }
+    const field = document.getElementById('field-select');
+    if (field) { field.disabled = activeTier === 'wasm'; fieldColorMode = field.value === 'velocity' ? 1 : 0; }
+    const legend = document.getElementById('field-legend');
+    if (legend) legend.textContent = activeTier === 'wasm'
+      ? 'Compatibility view. Component and velocity layers require the GPU or JavaScript viewer.'
+      : fieldColorMode === 1 ? 'Blue: approaching · Red: receding · Scale: −350 to +350 km/s. Black holes remain cyan.'
+      : 'Stellar colors are illustrative. Gas color shows density; cyan rings mark black holes.';
+    if (typeof window.dispatchEvent === 'function') window.dispatchEvent(new CustomEvent('galaxy-field', { detail: { mask: componentMask, colorMode: fieldColorMode } }));
+    if (activeTier === 'json') redrawFrame();
   }
 
   function resizeCanvasToDisplay() {
@@ -1111,14 +1350,77 @@ export function createUiApp({
     bindControls();
     resizeCanvasToDisplay();
     window.addEventListener?.("resize", resizeCanvasToDisplay);
+    window.addEventListener?.('galaxy-viewer-error', () => {
+      if (!activeSessionId || !activeTier || rendererBooting || !latestSummary) return;
+      const tier = activeTier;
+      nodes.viewerStatus.textContent = 'Restoring the preview…';
+      void attachToSession(latestSummary, { skipTier: tier === 'wasm' ? undefined : tier });
+    });
+    window.addEventListener?.('galaxy-stream-status', event => {
+      if (event.detail?.sessionId !== activeSessionId || rendererBooting) return;
+      const status = event.detail.status;
+      nodes.viewerStatus.textContent = status === 'connected'
+        ? `${activeTier === 'webgpu' ? 'WebGPU' : 'WebGL'} · Connected to Spark`
+        : status === 'suspended' ? 'Preview suspended while this tab is hidden'
+        : 'Reconnecting to Spark…';
+    });
+    window.addEventListener?.('galaxy-render-stats', event => {
+      if (event.detail?.sessionId !== activeSessionId) return;
+      const rendered = document.getElementById('rendered-count');
+      if (rendered) rendered.textContent = event.detail.count.toLocaleString();
+      const badge = document.getElementById('renderer-label');
+      if (badge) badge.textContent = event.detail.renderer === 'webgpu'
+        ? `WebGPU${event.detail.hdr ? ' · HDR' : ''}` : 'WebGL';
+    });
+    document.addEventListener?.('visibilitychange', () => {
+      if (activeTier === 'wasm') {
+        if (document.hidden) shutdownViewers();
+        else if (latestSummary) void attachToSession(latestSummary);
+      }
+      if (document.hidden && renderState.rafHandle !== null) {
+        cancelAnimationFrameImpl(renderState.rafHandle);
+        renderState.rafHandle = null;
+      }
+      if (activeTier === 'json') {
+        if (document.hidden) closeFrameSocket();
+        else if (activeSessionId) { openFrameSocket(activeSessionId); redrawFrame(); }
+      }
+    });
     try {
       await loadPresets();
       await restoreLatestSession();
     } catch (error) {
+      if (error.status === 401 && document.getElementById('access-dialog')) {
+        document.getElementById('access-dialog').showModal();
+        nodes.viewerStatus.textContent = 'Connect with your Spark access token.';
+        return;
+      }
       nodes.viewerStatus.textContent = error.message;
       throw error;
     }
   }
+
+  function confirmReplacement(action) {
+    if (!latestSummary || latestSummary.sim_time_myr <= 0 || savedSimTime === latestSummary.sim_time_myr) return true;
+    return window.confirm?.(`End this unsaved run and ${action}? Save a checkpoint first if you want to return to this moment.`) ?? false;
+  }
+  const observatoryTools = createObservatoryTools({ document, window, fetchJson, attachToSession,
+    stopActiveSession, confirmReplacement, getTier: () => activeTier, getSessionId: () => activeSessionId });
+  document.getElementById('access-form')?.addEventListener('submit', async event => {
+    event.preventDefault();
+    const input = document.getElementById('access-token');
+    const errorNode = document.getElementById('access-error');
+    const token = input.value;
+    input.value = '';
+    try {
+      const response = await fetchImpl('/api/auth', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token }) });
+      if (!response.ok) throw new Error('The access token was not accepted.');
+      document.getElementById('access-dialog').close();
+      errorNode.textContent = '';
+      await loadPresets();
+      await restoreLatestSession();
+    } catch (error) { errorNode.textContent = error.message; }
+  });
 
   return {
     boot,

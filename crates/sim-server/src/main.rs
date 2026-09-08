@@ -16,7 +16,7 @@ async fn main() -> anyhow::Result<()> {
     let state = Arc::new(AppState::new());
     let app = app::router(state);
     let addr: SocketAddr = std::env::var("SIM_SERVER_ADDR")
-        .unwrap_or_else(|_| "0.0.0.0:8080".to_string())
+        .unwrap_or_else(|_| "127.0.0.1:8080".to_string())
         .parse()
         .context("invalid SIM_SERVER_ADDR")?;
 

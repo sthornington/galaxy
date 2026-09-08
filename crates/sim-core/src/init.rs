@@ -1,4 +1,3 @@
-use anyhow::bail;
 use rand::{Rng, SeedableRng, rngs::SmallRng};
 use rand_distr::{Distribution, StandardNormal};
 use serde::{Deserialize, Serialize};
@@ -61,6 +60,9 @@ struct GalaxyPotential {
     disk_mass_msun: f64,
     disk_scale_radius_kpc: f64,
     disk_scale_height_kpc: f64,
+    gas_mass_msun: f64,
+    gas_scale_radius_kpc: f64,
+    gas_scale_height_kpc: f64,
     bulge_mass_msun: f64,
     bulge_scale_radius_kpc: f64,
     smbh_mass_msun: f64,
@@ -82,18 +84,16 @@ struct EquilibriumTable {
     disk_sigma_phi_sq: Vec<f64>,
     disk_sigma_z_sq: Vec<f64>,
     disk_streaming_speed_sq: Vec<f64>,
+    gas_streaming_speed_sq: Vec<f64>,
 }
 
 impl InitialConditions {
     pub fn generate(config: &SimulationConfig, seed: u64) -> Result<Self, InitialConditionError> {
-        if config.galaxies.is_empty() {
-            return Err(InitialConditionError::InvalidConfig(
-                "at least one galaxy is required".to_string(),
-            ));
-        }
-
+        let count = config
+            .validate()
+            .map_err(|error| InitialConditionError::InvalidConfig(error.to_string()))?;
         let mut rng = SmallRng::seed_from_u64(seed);
-        let mut particles = Vec::new();
+        let mut particles = Vec::with_capacity(count as usize);
         let mut total_mass_msun = 0.0;
 
         for (galaxy_index, galaxy) in config.galaxies.iter().enumerate() {
@@ -102,7 +102,15 @@ impl InitialConditions {
             } else {
                 generate_analytic_galaxy(config, galaxy_index as u32, galaxy, &mut rng)?
             };
-            total_mass_msun += galaxy_particles.iter().map(|particle| particle.mass_msun).sum::<f64>();
+            if particles.len() + galaxy_particles.len() > crate::config::MAX_PARTICLES as usize {
+                return Err(InitialConditionError::InvalidConfig(
+                    "loaded particles exceed the simulation limit".to_string(),
+                ));
+            }
+            total_mass_msun += galaxy_particles
+                .iter()
+                .map(|particle| particle.mass_msun)
+                .sum::<f64>();
             particles.extend(galaxy_particles);
         }
 
@@ -164,15 +172,18 @@ pub fn generate_analytic_galaxy(
     let potential = GalaxyPotential {
         halo_mass_msun: galaxy.halo_mass_msun,
         halo_scale_radius_kpc: galaxy.halo_scale_radius_kpc,
-        disk_mass_msun: galaxy.disk_mass_msun + galaxy.gas_mass_msun,
+        disk_mass_msun: galaxy.disk_mass_msun,
         disk_scale_radius_kpc: galaxy.disk_scale_radius_kpc,
         disk_scale_height_kpc: galaxy.disk_scale_height_kpc,
+        gas_mass_msun: galaxy.gas_mass_msun,
+        gas_scale_radius_kpc: galaxy.gas_scale_radius(),
+        gas_scale_height_kpc: galaxy.gas_scale_height(),
         bulge_mass_msun: galaxy.bulge_mass_msun,
         bulge_scale_radius_kpc: galaxy.bulge_scale_radius_kpc,
         smbh_mass_msun: galaxy.smbh.mass_msun,
     };
-    let equilibrium = build_equilibrium_table(galaxy, &config.gravity, potential);
-    let mut particles = Vec::new();
+    let equilibrium = build_equilibrium_table(galaxy, &config.gravity, &config.gas, potential);
+    let mut particles = Vec::with_capacity(galaxy.particle_count() as usize);
 
     extend_nfw_halo(
         &mut particles,
@@ -220,20 +231,10 @@ pub fn generate_analytic_galaxy(
     )?;
 
     if galaxy.gas_particle_count > 0 {
-        // The gas disk samples through the same Jeans machinery as the
-        // stellar disk (its mass is folded into the potential's disk term
-        // above); pressure support arrives with the SPH solver, so the MVP
-        // kinematics are simply a colder, more extended disk.
-        let gas_scale_radius_kpc = if galaxy.gas_scale_radius_kpc > 0.0 {
-            galaxy.gas_scale_radius_kpc
-        } else {
-            2.0 * galaxy.disk_scale_radius_kpc
-        };
-        let gas_scale_height_kpc = if galaxy.gas_scale_height_kpc > 0.0 {
-            galaxy.gas_scale_height_kpc
-        } else {
-            0.5 * galaxy.disk_scale_height_kpc
-        };
+        // The pressure force supplies gas support; random stellar Jeans
+        // velocities would count that support twice and heat the disk.
+        let gas_scale_radius_kpc = galaxy.gas_scale_radius();
+        let gas_scale_height_kpc = galaxy.gas_scale_height();
         extend_exponential_disk(
             &mut particles,
             rng,
@@ -266,6 +267,7 @@ pub fn generate_analytic_galaxy(
     Ok(particles)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn generate_uniform_sphere_galaxy(
     config: &SimulationConfig,
     galaxy_index: u32,
@@ -277,7 +279,7 @@ fn generate_uniform_sphere_galaxy(
     velocity_dispersion_kms: f64,
     edge_rotation_speed_kms: f64,
 ) -> Result<Vec<Particle>, InitialConditionError> {
-    if !(radius_kpc > 0.0) {
+    if !radius_kpc.is_finite() || radius_kpc <= 0.0 {
         return Err(InitialConditionError::InvalidConfig(
             "uniform sphere radius must be positive".to_string(),
         ));
@@ -335,6 +337,28 @@ fn generate_uniform_sphere_galaxy(
         edge_rotation_speed_kms,
     )?;
 
+    extend_uniform_sphere_component(
+        &mut particles,
+        rng,
+        galaxy_index,
+        ParticleComponent::Gas,
+        galaxy.gas_particle_count,
+        galaxy.gas_mass_msun,
+        radius_kpc,
+        config.gravity.disk_softening_kpc,
+        galaxy.color_rgba,
+        origin,
+        bulk_velocity,
+        velocity_dispersion_kms,
+        edge_rotation_speed_kms,
+    )?;
+    let rotation = rotation_from_euler_deg(galaxy.disk_tilt_deg);
+    for particle in &mut particles {
+        particle.position_kpc = origin + rotate(rotation, particle.position_kpc - origin);
+        particle.velocity_kms =
+            bulk_velocity + rotate(rotation, particle.velocity_kms - bulk_velocity);
+    }
+
     particles.push(Particle {
         galaxy_index,
         component: ParticleComponent::Smbh,
@@ -368,10 +392,11 @@ fn load_galaxy_from_snapshot(
         galaxy.velocity_kms[2],
     );
 
+    let rotation = rotation_from_euler_deg(galaxy.disk_tilt_deg);
     for particle in &mut particles {
         particle.galaxy_index = galaxy_index;
-        particle.position_kpc += origin;
-        particle.velocity_kms += bulk_velocity;
+        particle.position_kpc = origin + rotate(rotation, particle.position_kpc);
+        particle.velocity_kms = bulk_velocity + rotate(rotation, particle.velocity_kms);
         particle.color_rgba = match particle.component {
             ParticleComponent::Smbh => [1.0, 1.0, 1.0, 1.0],
             _ => galaxy.color_rgba,
@@ -382,6 +407,7 @@ fn load_galaxy_from_snapshot(
     Ok(particles)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extend_nfw_halo(
     particles: &mut Vec<Particle>,
     rng: &mut SmallRng,
@@ -410,10 +436,11 @@ fn extend_nfw_halo(
         let r = sample_nfw_radius(rng, scale_radius_kpc, virial_radius);
         let direction = sample_unit_vector(rng);
         let position = origin + direction * r;
-        let dispersion = interpolate_log_grid(&equilibrium.radii_kpc, &equilibrium.halo_sigma_sq, r)
-            .max(0.0)
-            .sqrt()
-            .max(4.0);
+        let dispersion =
+            interpolate_log_grid(&equilibrium.radii_kpc, &equilibrium.halo_sigma_sq, r)
+                .max(0.0)
+                .sqrt()
+                .max(4.0);
         let velocity = bulk_velocity + sample_gaussian3(rng, dispersion);
 
         particles.push(Particle {
@@ -430,6 +457,7 @@ fn extend_nfw_halo(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extend_uniform_sphere_component(
     particles: &mut Vec<Particle>,
     rng: &mut SmallRng,
@@ -448,7 +476,7 @@ fn extend_uniform_sphere_component(
     if count == 0 {
         return Ok(());
     }
-    if !(total_mass_msun > 0.0) {
+    if !total_mass_msun.is_finite() || total_mass_msun <= 0.0 {
         return Err(InitialConditionError::InvalidConfig(format!(
             "uniform sphere component {:?} needs positive mass when particle_count > 0",
             component
@@ -460,14 +488,15 @@ fn extend_uniform_sphere_component(
         let radius = radius_kpc * rng.random::<f64>().cbrt();
         let direction = sample_unit_vector(rng);
         let local_position = direction * radius;
-        let cylindrical_radius = (local_position.x * local_position.x + local_position.y * local_position.y)
-            .sqrt();
+        let cylindrical_radius =
+            (local_position.x * local_position.x + local_position.y * local_position.y).sqrt();
         let rotational_velocity = if cylindrical_radius > 1.0e-6 {
             // This is a collapsing protogalactic cloud, not a rigidly spinning solid body.
             // Bias the initial spin toward a differential-rotation field with weaker polar support:
             // outer equatorial material carries most of the angular momentum, while the interior
             // and high-latitude material remain less centrifugally supported and can collapse inward.
-            let cylindrical_fraction = (cylindrical_radius / radius_kpc.max(1.0e-6)).clamp(0.0, 1.0);
+            let cylindrical_fraction =
+                (cylindrical_radius / radius_kpc.max(1.0e-6)).clamp(0.0, 1.0);
             let polar_alignment = (cylindrical_radius / radius.max(1.0e-6)).clamp(0.0, 1.0);
             let tangential_speed = edge_rotation_speed_kms
                 * cylindrical_fraction.powf(0.65)
@@ -535,16 +564,7 @@ fn extend_exponential_disk(
             if sampled > max_radius {
                 continue;
             }
-            let taper = tapered_exponential_disk_surface_density_msun_per_kpc2(
-                total_mass_msun,
-                scale_radius_kpc,
-                sampled,
-            ) / exponential_disk_surface_density_msun_per_kpc2(
-                total_mass_msun,
-                scale_radius_kpc,
-                sampled,
-            )
-            .max(1.0e-300);
+            let taper = disk_taper(sampled / scale_radius_kpc);
             if rng.random::<f64>() <= taper {
                 break sampled;
             }
@@ -554,26 +574,37 @@ fn extend_exponential_disk(
         let local = Vec3::new(radius * phi.cos(), radius * phi.sin(), z);
         let rotated = rotate(rotation, local);
         let position = origin + rotated;
-        let sigma_r = interpolate_log_grid(&equilibrium.radii_kpc, &equilibrium.disk_sigma_r_sq, radius)
-            .max(0.0)
-            .sqrt();
-        let sigma_phi = interpolate_log_grid(
+        let mut sigma_r =
+            interpolate_log_grid(&equilibrium.radii_kpc, &equilibrium.disk_sigma_r_sq, radius)
+                .max(0.0)
+                .sqrt();
+        let mut sigma_phi = interpolate_log_grid(
             &equilibrium.radii_kpc,
             &equilibrium.disk_sigma_phi_sq,
             radius,
         )
         .max(0.0)
         .sqrt();
-        let sigma_z = interpolate_log_grid(&equilibrium.radii_kpc, &equilibrium.disk_sigma_z_sq, radius)
-            .max(0.0)
-            .sqrt();
+        let mut sigma_z =
+            interpolate_log_grid(&equilibrium.radii_kpc, &equilibrium.disk_sigma_z_sq, radius)
+                .max(0.0)
+                .sqrt();
         let streaming_speed = interpolate_log_grid(
             &equilibrium.radii_kpc,
-            &equilibrium.disk_streaming_speed_sq,
+            if component == ParticleComponent::Gas {
+                &equilibrium.gas_streaming_speed_sq
+            } else {
+                &equilibrium.disk_streaming_speed_sq
+            },
             radius,
         )
         .max(0.0)
         .sqrt();
+        if component == ParticleComponent::Gas {
+            sigma_r = 0.0;
+            sigma_phi = 0.0;
+            sigma_z = 0.0;
+        }
         let radial_direction = rotate(rotation, Vec3::new(phi.cos(), phi.sin(), 0.0));
         let tangent_direction = rotate(rotation, Vec3::new(-phi.sin(), phi.cos(), 0.0));
         let normal_direction = rotate(rotation, Vec3::new(0.0, 0.0, 1.0));
@@ -597,6 +628,7 @@ fn extend_exponential_disk(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extend_hernquist_bulge(
     particles: &mut Vec<Particle>,
     rng: &mut SmallRng,
@@ -701,6 +733,7 @@ fn sample_sech2_height(rng: &mut SmallRng, scale_height_kpc: f64) -> f64 {
 fn build_equilibrium_table(
     galaxy: &crate::GalaxyConfig,
     gravity: &GravityConfig,
+    gas: &crate::GasConfig,
     potential: GalaxyPotential,
 ) -> EquilibriumTable {
     let softening = PotentialSoftening {
@@ -717,6 +750,7 @@ fn build_equilibrium_table(
         .max(galaxy.disk_scale_radius_kpc * 20.0)
         .max(galaxy.bulge_scale_radius_kpc * 40.0)
         .max(galaxy.disk_scale_height_kpc * 50.0)
+        .max(potential.gas_scale_radius_kpc * 20.0)
         .max(8.0)
         * 3.0;
     let min_radius = gravity
@@ -737,6 +771,8 @@ fn build_equilibrium_table(
     let mut enclosed_mass = Vec::with_capacity(EQUILIBRIUM_SAMPLES);
     let mut circular_speed_sq = Vec::with_capacity(EQUILIBRIUM_SAMPLES);
     let mut surface_density = Vec::with_capacity(EQUILIBRIUM_SAMPLES);
+    let mut gas_pressure = Vec::with_capacity(EQUILIBRIUM_SAMPLES);
+    let mut gas_midplane_density = Vec::with_capacity(EQUILIBRIUM_SAMPLES);
 
     for &radius in &radii_kpc {
         halo_density.push(nfw_density_msun_per_kpc3(
@@ -761,6 +797,10 @@ fn build_equilibrium_table(
             ) + exponential_disk_enclosed_mass_msun(
                 potential.disk_mass_msun,
                 potential.disk_scale_radius_kpc,
+                effective_softened_radius(radius, softening.disk_kpc),
+            ) + exponential_disk_enclosed_mass_msun(
+                potential.gas_mass_msun,
+                potential.gas_scale_radius_kpc,
                 effective_softened_radius(radius, softening.disk_kpc),
             ) + softened_point_mass_enclosed_mass_msun(
                 potential.smbh_mass_msun,
@@ -787,6 +827,12 @@ fn build_equilibrium_table(
                 potential.disk_scale_height_kpc,
                 radius,
                 softening.disk_kpc,
+            ) + softened_miyamoto_nagai_circular_velocity_sq(
+                potential.gas_mass_msun,
+                potential.gas_scale_radius_kpc,
+                potential.gas_scale_height_kpc,
+                radius,
+                softening.disk_kpc,
             ) + softened_point_mass_circular_velocity_sq(
                 potential.smbh_mass_msun,
                 radius,
@@ -798,6 +844,20 @@ fn build_equilibrium_table(
             potential.disk_scale_radius_kpc,
             radius,
         ));
+        let gas_surface = tapered_exponential_disk_surface_density_msun_per_kpc2(
+            potential.gas_mass_msun,
+            potential.gas_scale_radius_kpc,
+            radius,
+        );
+        let rho = gas_surface / (2.0 * potential.gas_scale_height_kpc.max(1.0e-6));
+        let particle_mass = potential.gas_mass_msun / f64::from(galaxy.gas_particle_count.max(1));
+        let h = (gas.smoothing_eta * (particle_mass / rho.max(1.0e-30)).cbrt()).clamp(0.05, 0.45);
+        // Match the native Jeans pressure floor, including its density dependence.
+        let pressure = (gas.sound_speed_kms.powi(2) * rho).max(
+            16.0 / std::f64::consts::PI * gravity.grav_const_kpc_kms2_per_msun * h * h * rho * rho,
+        );
+        gas_midplane_density.push(rho);
+        gas_pressure.push(pressure);
     }
 
     let halo_sigma_sq = isotropic_jeans_sigma_sq(
@@ -828,6 +888,7 @@ fn build_equilibrium_table(
     let mut disk_sigma_phi_sq = vec![0.0; EQUILIBRIUM_SAMPLES];
     let mut disk_sigma_z_sq = vec![0.0; EQUILIBRIUM_SAMPLES];
     let mut disk_streaming_speed_sq = vec![0.0; EQUILIBRIUM_SAMPLES];
+    let mut gas_streaming_speed_sq = vec![0.0; EQUILIBRIUM_SAMPLES];
     let mut tracer_pressure = vec![0.0; EQUILIBRIUM_SAMPLES];
 
     for i in 0..EQUILIBRIUM_SAMPLES {
@@ -836,15 +897,16 @@ fn build_equilibrium_table(
         let sigma_r = if surface_density[i] > 0.0 {
             (TOOMRE_Q_TARGET * 3.36 * GRAV_CONST_KPC_KMS2_PER_MSUN * surface_density[i]
                 / kappa.max(1.0e-4))
-                .max(8.0)
-                .min(circular_speed_sq[i].max(0.0).sqrt() * DISK_SIGMA_R_MAX_VC_FRACTION)
+            .max(8.0)
+            .min(circular_speed_sq[i].max(0.0).sqrt() * DISK_SIGMA_R_MAX_VC_FRACTION)
         } else {
             0.0
         };
         // The epicyclic ratio kappa/(2*Omega) physically spans [0.5, 1.0]
         // (Keplerian outskirts to solid-body core).
-        let sigma_phi =
-            (sigma_r * kappa / (2.0 * omega.max(1.0e-4))).max(0.5 * sigma_r).min(sigma_r);
+        let sigma_phi = (sigma_r * kappa / (2.0 * omega.max(1.0e-4)))
+            .max(0.5 * sigma_r)
+            .min(sigma_r);
         let sigma_z = (std::f64::consts::PI
             * GRAV_CONST_KPC_KMS2_PER_MSUN
             * surface_density[i]
@@ -861,10 +923,18 @@ fn build_equilibrium_table(
 
     for i in 0..EQUILIBRIUM_SAMPLES {
         let dln_pressure_dln_r = derivative_ln_on_grid(&radii_kpc, &tracer_pressure, i);
-        let streaming_sq = circular_speed_sq[i]
-            - disk_sigma_phi_sq[i]
+        let streaming_sq = circular_speed_sq[i] - disk_sigma_phi_sq[i]
             + disk_sigma_r_sq[i] * (1.0 + dln_pressure_dln_r);
         disk_streaming_speed_sq[i] = streaming_sq.max(0.0);
+        // Radial Euler balance includes isothermal support and the same
+        // resolution-dependent pressure floor as the native hydro solver.
+        let pressure_support = if gas_midplane_density[i] > 1.0e-18 {
+            radii_kpc[i] * derivative_on_grid(&radii_kpc, &gas_pressure, i)
+                / gas_midplane_density[i]
+        } else {
+            0.0
+        };
+        gas_streaming_speed_sq[i] = (circular_speed_sq[i] + pressure_support).max(0.0);
     }
 
     EquilibriumTable {
@@ -875,6 +945,7 @@ fn build_equilibrium_table(
         disk_sigma_phi_sq,
         disk_sigma_z_sq,
         disk_streaming_speed_sq,
+        gas_streaming_speed_sq,
     }
 }
 
@@ -890,12 +961,11 @@ fn isotropic_jeans_sigma_sq(
     for i in (0..radii_kpc.len().saturating_sub(1)).rev() {
         let r0 = radii_kpc[i].max(softening_kpc);
         let r1 = radii_kpc[i + 1].max(softening_kpc);
-        let integrand0 = density_profile[i] * GRAV_CONST_KPC_KMS2_PER_MSUN * enclosed_mass_msun[i]
-            / (r0 * r0);
-        let integrand1 = density_profile[i + 1]
-            * GRAV_CONST_KPC_KMS2_PER_MSUN
-            * enclosed_mass_msun[i + 1]
-            / (r1 * r1);
+        let integrand0 =
+            density_profile[i] * GRAV_CONST_KPC_KMS2_PER_MSUN * enclosed_mass_msun[i] / (r0 * r0);
+        let integrand1 =
+            density_profile[i + 1] * GRAV_CONST_KPC_KMS2_PER_MSUN * enclosed_mass_msun[i + 1]
+                / (r1 * r1);
         running_integral += 0.5 * (r1 - r0) * (integrand0 + integrand1);
         sigma_sq[i] = if density_profile[i] > 1.0e-18 {
             (running_integral / density_profile[i]).max(0.0)
@@ -1076,6 +1146,9 @@ fn nfw_density_msun_per_kpc3(total_mass_msun: f64, scale_radius_kpc: f64, radius
     if !(total_mass_msun > 0.0 && scale_radius_kpc > 0.0 && radius_kpc > 0.0) {
         return 0.0;
     }
+    if radius_kpc >= nfw_virial_radius_kpc(scale_radius_kpc) {
+        return 0.0;
+    }
     let concentration = NFW_CONCENTRATION;
     let norm = (1.0 + concentration).ln() - concentration / (1.0 + concentration);
     let rho0 = total_mass_msun / (4.0 * std::f64::consts::PI * scale_radius_kpc.powi(3) * norm);
@@ -1087,19 +1160,23 @@ fn hernquist_enclosed_mass_msun(mass_msun: f64, scale_radius_kpc: f64, radius_kp
     if !(mass_msun > 0.0 && scale_radius_kpc > 0.0 && radius_kpc > 0.0) {
         return 0.0;
     }
-    mass_msun * (radius_kpc / (radius_kpc + scale_radius_kpc)).powi(2)
+    let fraction = (radius_kpc / (radius_kpc + scale_radius_kpc)).powi(2);
+    mass_msun * (fraction / (40.0_f64 / 41.0).powi(2)).min(1.0)
 }
 
-fn hernquist_density_msun_per_kpc3(
-    mass_msun: f64,
-    scale_radius_kpc: f64,
-    radius_kpc: f64,
-) -> f64 {
+fn hernquist_density_msun_per_kpc3(mass_msun: f64, scale_radius_kpc: f64, radius_kpc: f64) -> f64 {
     if !(mass_msun > 0.0 && scale_radius_kpc > 0.0 && radius_kpc > 0.0) {
         return 0.0;
     }
+    if radius_kpc >= 40.0 * scale_radius_kpc {
+        return 0.0;
+    }
     mass_msun * scale_radius_kpc
-        / (2.0 * std::f64::consts::PI * radius_kpc * (radius_kpc + scale_radius_kpc).powi(3))
+        / (2.0
+            * std::f64::consts::PI
+            * radius_kpc
+            * (radius_kpc + scale_radius_kpc).powi(3)
+            * (40.0_f64 / 41.0).powi(2))
 }
 
 fn exponential_disk_surface_density_msun_per_kpc2(
@@ -1119,18 +1196,43 @@ fn tapered_exponential_disk_surface_density_msun_per_kpc2(
     scale_radius_kpc: f64,
     radius_kpc: f64,
 ) -> f64 {
-    let base = exponential_disk_surface_density_msun_per_kpc2(
-        mass_msun,
-        scale_radius_kpc,
-        radius_kpc,
-    );
+    let base =
+        exponential_disk_surface_density_msun_per_kpc2(mass_msun, scale_radius_kpc, radius_kpc);
     if base <= 0.0 {
         return 0.0;
     }
-    let cutoff_radius = 4.4 * scale_radius_kpc;
-    let taper_width = 0.35 * scale_radius_kpc.max(1.0e-6);
-    let taper = 1.0 / (1.0 + ((radius_kpc - cutoff_radius) / taper_width).exp());
-    base * taper
+    base * disk_taper(radius_kpc / scale_radius_kpc) / disk_mass_fraction()
+}
+
+fn disk_taper(radius_in_scale_lengths: f64) -> f64 {
+    if radius_in_scale_lengths > DISK_TRUNCATION_SCALE_RADII {
+        return 0.0;
+    }
+    1.0 / (1.0 + ((radius_in_scale_lengths - 4.4) / 0.35).exp())
+}
+
+fn integrate_disk_fraction(max_radius: f64) -> f64 {
+    // Simpson quadrature of the same radial PDF used by the rejection sampler.
+    const INTERVALS: usize = 256;
+    let step = max_radius.min(DISK_TRUNCATION_SCALE_RADII) / INTERVALS as f64;
+    let mut sum = 0.0;
+    for index in 0..=INTERVALS {
+        let x = index as f64 * step;
+        let weight = if index == 0 || index == INTERVALS {
+            1.0
+        } else if index % 2 == 0 {
+            2.0
+        } else {
+            4.0
+        };
+        sum += weight * x * (-x).exp() * disk_taper(x);
+    }
+    sum * step / 3.0
+}
+
+fn disk_mass_fraction() -> f64 {
+    static NORMALIZATION: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *NORMALIZATION.get_or_init(|| integrate_disk_fraction(DISK_TRUNCATION_SCALE_RADII))
 }
 
 fn exponential_disk_enclosed_mass_msun(
@@ -1142,7 +1244,7 @@ fn exponential_disk_enclosed_mass_msun(
         return 0.0;
     }
     let x = radius_kpc / scale_radius_kpc;
-    mass_msun * (1.0 - (-x).exp() * (1.0 + x))
+    mass_msun * integrate_disk_fraction(x) / disk_mass_fraction()
 }
 
 fn miyamoto_nagai_circular_velocity_sq(
@@ -1191,18 +1293,7 @@ fn rotate(matrix: [[f64; 3]; 3], v: Vec3) -> Vec3 {
 }
 
 pub fn validate_particle_count(config: &SimulationConfig) -> anyhow::Result<u64> {
-    let mut total = 0_u64;
-    for galaxy in &config.galaxies {
-        total += u64::from(galaxy.halo_particle_count)
-            + u64::from(galaxy.disk_particle_count)
-            + u64::from(galaxy.bulge_particle_count)
-            + u64::from(galaxy.gas_particle_count)
-            + 1;
-    }
-    if total == 0 {
-        bail!("configuration produced zero particles");
-    }
-    Ok(total)
+    config.validate()
 }
 
 #[cfg(test)]
@@ -1221,7 +1312,10 @@ mod tests {
             .iter()
             .filter(|particle| matches!(particle.component, super::ParticleComponent::Gas))
             .count();
-        assert_eq!(gas, 700_000, "gas disk must generate exactly the configured particle count");
+        assert_eq!(
+            gas, 700_000,
+            "gas disk must generate exactly the configured particle count"
+        );
     }
 
     use rand::SeedableRng;
@@ -1232,6 +1326,46 @@ mod tests {
     fn nfw_enclosed_mass_fraction(x: f64, concentration: f64) -> f64 {
         let m = |t: f64| (1.0 + t).ln() - t / (1.0 + t);
         m(x) / m(concentration)
+    }
+
+    #[test]
+    fn truncated_analytic_profiles_integrate_to_the_sampled_mass() {
+        let mass = 7.0e10;
+        let scale = 3.0;
+        assert_eq!(
+            super::hernquist_enclosed_mass_msun(mass, scale, 40.0 * scale),
+            mass
+        );
+        assert_eq!(
+            super::hernquist_enclosed_mass_msun(mass, scale, 100.0 * scale),
+            mass
+        );
+        assert_eq!(
+            super::hernquist_density_msun_per_kpc3(mass, scale, 40.0 * scale),
+            0.0
+        );
+        assert_eq!(
+            super::nfw_density_msun_per_kpc3(mass, scale, NFW_CONCENTRATION * scale),
+            0.0
+        );
+        assert!(
+            (super::exponential_disk_enclosed_mass_msun(mass, scale, 5.5 * scale) / mass - 1.0)
+                .abs()
+                < 1e-12
+        );
+        // Independently integrate the published surface-density profile.
+        let bins = 20_000;
+        let dr = 5.5 * scale / bins as f64;
+        let integral: f64 = (0..bins)
+            .map(|i| {
+                let r = (i as f64 + 0.5) * dr;
+                2.0 * std::f64::consts::PI
+                    * r
+                    * dr
+                    * super::tapered_exponential_disk_surface_density_msun_per_kpc2(mass, scale, r)
+            })
+            .sum();
+        assert!((integral / mass - 1.0).abs() < 1e-7);
     }
 
     #[test]

@@ -1,22 +1,168 @@
-# Real-browser WebGL smoke test
+# Browser regressions
 
-Runs the actual WebGL viewer in headless Chromium (SwiftShader) against the
-live server, hooks `drawArrays`, and verifies the paused -> streaming
-transition renders the full particle count. This catches whole-tier failures
-(e.g. shader link errors on strict GLSL linkers) that node-mocked tests
-cannot see — the 2026-07-14 `u_style` uniform-precision mismatch killed the
-entire WebGL tier on ANGLE/Metal and was only caught this way.
+These tests run actual renderer shaders in headless Chromium. Playwright is
+pinned in `package-lock.json`.
 
-Setup (once):
-    cd tests/browser-smoke && npm install playwright && npx playwright install chromium
-    # container lacks nspr/nss; fetch locally, no root needed:
-    mkdir -p libs && cd libs && apt-get download libnspr4 libnss3 && for f in *.deb; do dpkg-deb -x "$f" extracted/; done
+```bash
+cd tests/browser-smoke
+npm ci
+npx playwright install chromium
+# Linux hosts also need Chromium's system libraries, including NSS/NSPR.
+# If they are not already installed:
+npx playwright install-deps chromium
+```
 
-Run (server on :8080 with a session available; the script creates none):
-    LD_LIBRARY_PATH=$PWD/libs/extracted/usr/lib/aarch64-linux-gnu \
-    PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS=1 node webgl-smoke.mjs
+## WebGL, worker transport, JSON, and WASM
 
-Expect: "PAUSED"/"STREAMING" lit-pixel counts of similar magnitude and
-pts equal to the session's full preview count while streaming. A tier
-fallback (WASM/JSON) or a shader link failure shows up as a page error and
-a small pts value.
+Build the current server and WASM viewer from the repository root:
+
+```bash
+cargo build --release -p sim-server
+./scripts/build-viewer.sh
+SIM_SERVER_ADDR=127.0.0.1:18081 target/release/sim-server
+```
+
+In a second terminal:
+
+```bash
+cd tests/browser-smoke
+npm run test:webgl
+```
+
+The server must be isolated: the test refuses to run when any existing session
+is present. It creates its own 4,098-particle CUDA fixture, runs it briefly,
+and stops it in finally. It never connects to port 8080 by default. Do not
+run concurrently with GPU physics benchmarks.
+
+Assertions cover shader draws and visible pixels, exact paused budget
+replacement without advancing physics time, idle redraw suspension, camera
+wakeup, reconnect after the first frame, pause/resume, WebGL context-loss
+fallback to JSON, mobile layout overflow, and WASM protocol/resize rendering.
+
+## WebGPU
+
+```bash
+cd tests/browser-smoke
+npm run test:webgpu
+```
+
+This test uses deterministic HTTP/WebSocket fixtures and Vulkan SwiftShader.
+It needs no simulation server or CUDA device. The script enables unsafe WebGPU
+and software Vulkan only for its isolated test browser. It asserts actual
+WebGPU pipeline submissions, the expected six vertices per particle, no
+renderer fallback/errors, PNG capture and download, component filtering,
+radial-velocity coloring, and an actual MediaRecorder video download.
+The same deterministic test can exercise WebGL without CUDA:
+
+```bash
+SMOKE_RENDERER=webgl node webgpu-smoke.mjs
+```
+
+Inline transport is used because
+Playwright's WebSocket fixture intercepts the page socket; the WebGL test
+independently covers the real worker socket.
+
+These software tests verify correctness and compatibility. They do not measure
+M4 Max frame rate or verify physical HDR display output. Check Safari and Chrome
+on the target Mac, including 60/120 Hz displays, when validating performance.
+
+## Environment overrides
+
+- SMOKE_BASE_URL: isolated WebGL server URL; default http://127.0.0.1:18081.
+- SMOKE_OUTPUT_DIR: existing directory for screenshots; defaults to a new
+  temporary directory printed with the test result.
+- PLAYWRIGHT_MODULE: optional absolute path to an existing Playwright
+  index.mjs; normally omitted after npm ci.
+- On containers using locally extracted NSS/NSPR libraries, set LD_LIBRARY_PATH
+  to that library directory and PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS=1.
+  This skips only Playwright's dependency precheck; the libraries still must exist.
+
+Both scripts exit nonzero on assertion failure and close their browser.
+
+## Numerical studio and projection liquids
+
+`node tests/browser-smoke/lab-smoke.mjs` (repository root) uses HTTP/WebSocket
+fixtures and real software WebGL2, without CUDA. It covers Aero, reference WCSPH
+and experimental MAC APIC presentation, same-origin navigation, backend
+browsing without session mutation, prescribed-density labeling, PNG capture,
+mobile layout, idle drawing and context restoration. Set `SMOKE_SPARSE=1` for
+the sparse-particle display fixture; neither fixture validates fluid physics.
+
+`node tests/browser-smoke/lab-surface-smoke.mjs` checks analytic depth smoothing,
+interior-hole filling, unchanged silhouette bounds and disconnected depth layers.
+`node tests/browser-smoke/lab-surface-aliasing.mjs` measures a regular three-layer
+APIC marker lattice at three zoom levels, full/52% sampling and five subpixel
+camera offsets. It uses the production depth shader and an analytic plane control;
+positions and sample identities remain fixed. Both run without CUDA or a server.
+For a repeatable anti-aliasing comparison, use fresh output directories:
+
+```bash
+SURFACE_MODULE_PATH=/absolute/baseline/surface.mjs \\
+  SMOKE_OUTPUT_DIR=/absolute/results/before node tests/browser-smoke/lab-surface-aliasing.mjs
+SURFACE_REFERENCE_REPORT=/absolute/results/before/result.json \\
+  SURFACE_MAX_RESIDUAL_RATIO=1 SMOKE_OUTPUT_DIR=/absolute/results/after \\
+  node tests/browser-smoke/lab-surface-aliasing.mjs
+```
+
+The explicit ratio gate rejects any increase in spatial residual, high-frequency
+residual or temporal residual in any case. Without it the test is measurement-only
+for aliasing, while finite-depth, coverage and layer-separation assertions still
+apply. Software-rendered timings do not measure M4 Max performance.
+
+The current projection scene identifies `cuda_mac_apic`, pure affine transfer
+with three markers per grid axis and zero PIC/FLIP blend, and the server-reported
+`mac_mgpcg` pressure method. The compatibility route/config names still contain
+`gravity-maze-flip` / `liquid_flip`; they do not identify the transfer algorithm.
+Legacy attached PIC/FLIP sessions keep their own identity and cannot reset
+through a newly promoted APIC preset with the same ID. Display draw rate, received
+field cadence and physical seconds per compute-wall-second remain separate;
+these fixtures do not establish Mac performance or real-time simulation.
+
+With an explicitly reserved GPU window and an isolated, empty lab server:
+
+```bash
+SMOKE_BASE_URL=http://127.0.0.1:18082 SMOKE_PRESET=gravity-maze-flip \
+  node tests/browser-smoke/lab-live-smoke.mjs
+SMOKE_BASE_URL=http://127.0.0.1:18082 SMOKE_PRESET=gravity-maze-flip \
+  SMOKE_MAX_WALL_SECONDS=1800 node tests/browser-smoke/lab-liquid-horizon.mjs
+```
+
+The first command checks one physical step, paused sampling, reconnect and
+cleanup. The second requires 0.5 physical seconds and actual inside-tank maze
+passage, recording every batch. Projection acceptance checks configured pressure
+residual and volume-drift limits, last-projection dimensionless divergence
+≤ 1e-4, and zero numerical warnings/flags/cap hits/wall violations. It never
+interprets prescribed density or inapplicable Mach placeholders as validation.
+The existing `SMOKE_PRESET=both` horizon command still runs the two reference
+scenes (impact and SPH maze), not a substituted projection backend.
+
+Both scripts also accept `SMOKE_PRESET=drop-impact-flip` and
+`SMOKE_PRESET=capillary-drop-flip`. These select the actual experimental MAC APIC
+capillary backend, check the positive catalog/native surface-tension coefficient,
+capillary timestep, interface counts and finite surface-area/energy diagnostics,
+and capture the milk presentation. Energy must equal the reported coefficient
+times area; this is metadata consistency, not a conservation certificate. Native
+warning flags, including the total-energy guard, remain fatal.
+
+New positive-surface-tension APIC sessions additionally require diagnostics ABI3
+(configuration remains ABI2): a persistent `advected_level_set` interface,
+`closest_point_level_set_normal_divergence` curvature, and no rebuilding from
+markers. Current/initial interface volumes must be positive and their reported
+relative drift must agree with the volume ratio and stay within 3%, independently
+of the existing marker-CIC volume-proxy gate. The UI displays those two drift
+measurements separately. Reference SPH and the zero-surface-tension maze do not
+inherit these new diagnostic requirements.
+
+The impact horizon is 0.15 physical seconds and requires tagged initial-drop
+descent and arrival at the pool. The isolated capillary-drop horizon is also
+0.15 seconds, but does **not** require artificial motion from an equilibrium
+drop. It is an operational stability check, not a Laplace-pressure,
+oscillation-frequency, refinement or optical reference test. All previous horizon
+cases and the new isolated drop require the complete canonical marker population.
+Only a new `drop-impact-flip` population exceeding the fixed 262144-record budget
+uses deterministic `floor(k*N/n)` samples: its report explicitly records the full
+population, shown count and sampled-operational scope. Budget, generation and
+material population must stay fixed, preserving the selected identities. Native
+acceptance separately owns full-population trajectory/contact checks; sampled
+browser counts are never called full-population evidence. Lifecycle checks use a
+bounded preview independently.

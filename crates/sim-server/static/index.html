@@ -3,82 +3,98 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Galaxy Engine</title>
+    <meta name="theme-color" content="#080b12" />
+    <meta name="description" content="Explore evolving galaxies in a live observatory connected to your Spark." />
+    <title>Galaxy Observatory</title>
     <link rel="stylesheet" href="/style.css" />
+    <link rel="stylesheet" href="/studio-nav.css" />
   </head>
   <body>
     <main class="shell">
-      <section class="hero">
-        <p class="eyebrow">DGX Spark / GB10</p>
-        <h1>Galaxy Evolution Control Room</h1>
-        <p class="lede">
-          Browser-connected control plane for the Rust + CUDA galactic evolution
-          engine. Frames stream over a binary WebSocket straight into GPU
-          vertex buffers (WebGL2 point sprites, ~260k particles), with
-          Rust/WASM and pure-JS renderers as fallbacks.
-        </p>
-      </section>
-
-      <section class="panel panel-presets">
-        <div class="panel-header">
-          <h2>Presets</h2>
-          <button id="refresh-presets" class="secondary">Refresh</button>
+      <header class="topbar suite-header">
+        <a class="suite-brand" href="/" aria-label="Field simulation studio home"><span class="suite-brand-mark" aria-hidden="true">F</span><span><strong>FIELD</strong><small>SIMULATION STUDIO</small></span></a>
+        <nav class="suite-nav" aria-label="Simulation modules"><a data-studio-module="galaxy" href="/" aria-current="page">Galaxy</a><a data-studio-module="aero" href="/lab/?module=aero">Aerodynamics</a><a data-studio-module="liquid" href="/lab/?module=liquid">Liquids</a></nav>
+        <div class="topbar-actions suite-header-actions">
+          <span class="connection-pill"><span class="status-dot"></span> Spark <span class="muted">/ live simulation</span></span>
+          <button id="toggle-scenes" class="secondary">Scenes</button>
+          <button id="fullscreen-btn" class="secondary" title="Full screen (F)">Full screen <span aria-hidden="true">↗</span></button>
         </div>
-        <div id="preset-list" class="preset-grid"></div>
+      </header>
+
+      <section class="panel panel-view" aria-label="Galaxy observatory">
+        <div class="view-header">
+          <div><p class="eyebrow">YOUR WINDOW INTO THE COSMOS</p><h1>Watch galaxies evolve.</h1></div>
+          <span id="renderer-label" class="renderer-label">Ready when you are</span>
+        </div>
+        <div id="stage" class="stage" data-state="empty">
+          <canvas id="preview-canvas" width="1280" height="720" tabindex="0" aria-label="Galaxy preview"></canvas>
+          <div class="empty-state"><span class="empty-orbit" aria-hidden="true">✦</span><h2>A universe of possibilities.</h2><p>Choose a scene to bring it into view.</p></div>
+          <div class="camera-toolbar" aria-label="Camera views">
+            <button data-camera="orbit" class="secondary" title="Perspective view">Perspective</button>
+            <button data-camera="top" class="secondary" title="View from above">Top</button>
+            <button data-camera="edge" class="secondary" title="View along the disk">Edge</button>
+            <button data-camera="reset" class="secondary" title="Frame the galaxies (Home)">Recenter</button>
+          </div>
+        </div>
+        <div class="view-footer">
+          <p id="viewer-status" role="status" aria-live="polite">Choose a scene to connect to Spark.</p>
+          <span class="render-count"><strong id="rendered-count">0</strong> sampled</span>
+        </div>
+        <p class="viewer-help">Drag to orbit · Shift-drag to pan · Scroll or pinch to zoom · Double-click to recenter. <span class="keyboard-help">Arrow keys orbit; + / − zoom.</span></p>
       </section>
 
-      <section class="panel panel-session">
-        <div class="panel-header">
-          <h2>Session</h2>
+      <section class="panel panel-session" aria-label="Playback and display">
+        <div class="playback-row">
+          <div class="session-heading"><span id="session-state" data-state="idle">idle</span><span id="session-id" title="Session identifier">No active scene</span></div>
           <div class="controls">
-            <button id="pause-btn" class="secondary">Pause</button>
-            <button id="resume-btn">Resume</button>
-            <button id="stop-btn" class="secondary">Stop</button>
-            <button id="step-btn" class="secondary">Single Step</button>
-            <button id="snapshot-btn" class="secondary">Snapshot</button>
+            <button id="resume-btn" disabled title="Resume simulation (Space)">Play <span aria-hidden="true">▶</span></button>
+            <button id="pause-btn" class="secondary" disabled title="Pause simulation (Space)">Pause</button>
+            <button id="step-btn" class="secondary" disabled title="Advance one simulation step">Step</button>
+            <button id="snapshot-btn" class="secondary" disabled>Save checkpoint</button>
+            <button id="stop-btn" class="quiet" disabled>End session</button>
           </div>
+        </div>
+        <div class="capture-controls" aria-label="Capture this view">
+          <button id="screenshot-btn" class="quiet" disabled>Save image</button>
+          <button id="record-btn" class="quiet" disabled>Record clip</button>
+          <span id="capture-status" role="status"></span>
         </div>
         <div class="stats">
-          <div><span>Session</span><strong id="session-id">none</strong></div>
-          <div><span>State</span><strong id="session-state">idle</strong></div>
-          <div><span>Sim Time</span><strong id="sim-time">0.00 Myr</strong></div>
-          <div><span>Particles</span><strong id="particle-count">0</strong></div>
-          <div><span>Preview</span><strong id="preview-count">0</strong></div>
-          <div><span>Sim Rate</span><strong id="sim-rate">&ndash;</strong></div>
+          <div><span>Simulation time</span><strong id="sim-time">0.00 Myr</strong></div>
+          <div><span>Total particles</span><strong id="particle-count">0</strong></div>
+          <div><span>Stream sample</span><strong id="preview-count">0</strong></div>
+          <div><span>Evolution rate</span><strong id="sim-rate">—</strong></div>
         </div>
-        <div class="stats budget-row">
-          <div class="budget-slider">
-            <span>Streamed particles</span>
-            <input id="budget-slider" type="range" min="15" max="22" step="0.25" value="22" />
-            <strong id="budget-label">all</strong>
-          </div>
-          <div class="budget-slider">
-            <span>Star style</span>
-            <select id="style-select">
-              <option value="glow">Soft glow</option>
-              <option value="dots">Crisp dots</option>
-            </select>
-          </div>
+        <p id="physics-notice" class="physics-notice" role="status" hidden></p>
+        <div class="display-controls">
+          <label class="quality-control" for="quality-select"><span>Detail</span><select id="quality-select"><option value="" disabled>Custom / compatibility</option><option value="131072">Balanced · 131k</option><option value="524288" selected>High · 524k</option><option value="1048576">Cinematic · 1m</option><option value="2097152">Ultra · 2m</option></select></label>
+          <label class="budget-slider" for="budget-slider"><span>Stream budget <strong id="budget-label">524,288</strong></span><input id="budget-slider" type="range" min="14" max="21" step="0.25" value="19" /></label>
+          <label for="style-select"><span>Star appearance</span><select id="style-select"><option value="glow">Soft glow</option><option value="dots">Crisp stars</option></select></label>
         </div>
+        <div class="layer-controls">
+          <span>Show</span><label><input type="checkbox" data-component="stars" checked />Stars</label><label><input type="checkbox" data-component="gas" checked />Gas</label><label><input type="checkbox" data-component="smbh" checked />Black holes</label>
+          <label class="field-control" for="field-select">Color by <select id="field-select"><option value="natural">Stellar appearance</option><option value="velocity">Radial velocity</option></select></label>
+        </div>
+        <p id="field-legend" class="field-legend">Stellar colors are illustrative. Gas color shows density; cyan rings mark black holes.</p>
       </section>
 
-      <section class="panel panel-view">
-        <div class="panel-header">
-          <h2>Preview</h2>
-          <p id="viewer-status">Awaiting session creation.</p>
-        </div>
-        <canvas id="preview-canvas" width="1280" height="720"></canvas>
-        <p class="viewer-help">
-          Left-drag orbits around the current focus. Shift-drag or right-drag pans
-          the focus plane. The scroll wheel dollies in and out, and double-click
-          resets the camera. The axis marker shows the simulation origin:
-          <span class="axis-x">+X</span>,
-          <span class="axis-y">+Y</span>,
-          <span class="axis-z">+Z</span>.
-        </p>
-      </section>
+      <aside class="panel panel-presets" aria-label="Scene library">
+        <div class="panel-header"><div><p class="eyebrow">EXPLORE</p><h2>Scene library</h2></div><button id="refresh-presets" class="quiet" title="Refresh scene library">↻</button></div>
+        <p class="library-intro">From a quiet spiral to a cosmic collision. Each scene evolves on your Spark.</p>
+        <div id="preset-list" class="preset-grid"></div>
+        <p class="library-note">Distances in kiloparsecs · Time in millions of years. Stellar colors are illustrative.</p>
+        <details class="history-panel"><summary>Saved checkpoints <button id="refresh-history" class="quiet" type="button" aria-label="Refresh checkpoints">↻</button><button id="import-checkpoint" class="quiet" type="button">Import</button></summary><input id="checkpoint-file" type="file" accept=".galaxy" hidden /><button id="cancel-import" class="quiet" hidden>Cancel upload</button><div id="checkpoint-list"><p class="history-empty">Your saved runs will appear here.</p></div></details>
+      </aside>
     </main>
-
+    <dialog id="access-dialog" aria-labelledby="access-title">
+      <form id="access-form">
+        <p class="eyebrow">CONNECT TO YOUR SPARK</p><h2 id="access-title">Observatory access</h2>
+        <p>This Spark requires an access token.</p>
+        <label for="access-token">Access token</label><input id="access-token" type="password" autocomplete="current-password" required />
+        <p id="access-error" role="alert"></p><button type="submit">Connect</button>
+      </form>
+    </dialog>
     <script type="module" src="/fallback.mjs"></script>
+    <script type="module" src="/studio-nav.mjs"></script>
   </body>
 </html>
