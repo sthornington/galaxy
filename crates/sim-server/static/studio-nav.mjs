@@ -1,4 +1,4 @@
-export const STUDIO_ROUTES = Object.freeze({ galaxy: '/', aero: '/lab/?module=aero', liquid: '/lab/?module=liquid' });
+export const STUDIO_ROUTES = Object.freeze({ galaxy: '/', aero: '/lab/?module=aero', liquid: '/lab/?module=liquid', singularity: '/singularity/' });
 
 export function labModuleFromUrl(value) {
   return new URL(value, 'http://studio.invalid').searchParams.get('module') === 'liquid' ? 'liquid' : 'aero';

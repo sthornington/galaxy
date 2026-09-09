@@ -211,6 +211,8 @@ fn encode_preview_delta(previous: &[u8], current: &[u8]) -> Option<Vec<u8>> {
 #[derive(Clone)]
 pub struct AppState {
     pub(crate) lab: crate::lab::LabRegistry,
+    pub(crate) singularity: crate::singularity::ExplorerRegistry,
+    pub(crate) paper_core: crate::paper_core::PaperCoreRegistry,
     presets: Vec<MergerPreset>,
     sessions: SessionRegistry,
     static_dir: PathBuf,
@@ -222,13 +224,16 @@ pub struct AppState {
 
 impl AppState {
     pub fn new() -> Self {
+        let static_dir = std::env::var_os("SIM_STATIC_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("static"));
         Self {
             lab: crate::lab::LabRegistry::default(),
+            singularity: crate::singularity::ExplorerRegistry::default(),
+            paper_core: crate::paper_core::PaperCoreRegistry::new(static_dir.clone()),
             presets: built_in_presets(),
             sessions: SessionRegistry::default(),
-            static_dir: std::env::var_os("SIM_STATIC_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("static")),
+            static_dir,
             access_token: std::env::var("SIM_ACCESS_TOKEN")
                 .ok()
                 .filter(|token| !token.is_empty()),
@@ -282,6 +287,8 @@ pub fn router(state: Arc<AppState>) -> Router {
     let static_dir = state.static_dir.clone();
     Router::new()
         .merge(crate::lab::router())
+        .merge(crate::singularity::router())
+        .merge(crate::paper_core::router())
         .route("/api/health", get(health))
         .route("/api/auth", post(authenticate))
         .route("/api/presets", get(list_presets))
@@ -318,6 +325,8 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
         "preview_packet_version": PREVIEW_PACKET_VERSION,
         "preview_delta_version": PREVIEW_DELTA_VERSION,
         "lab_packet_version": 1,
+        "singularity_packet_version": 1,
+        "singularity_backend_initialization": "on_frame_request",
         "backend": "cuda",
         "backend_initialization": "on_session_create",
         "authentication_required": state.access_token.is_some(),

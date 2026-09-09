@@ -1,5 +1,37 @@
 # Browser regressions
 
+## Computed paper inner-core animation
+
+`node tests/browser-smoke/paper-core-live-smoke.mjs` checks the current
+`/singularity/` page against the actual CUDA paper-core endpoint. Use an isolated
+server on port 18082 and own `/tmp/galaxy-science-validation.lock`. It checks
+autoplay, moving/interpolated material heads, pause/seek/reset, signed velocity,
+speed and pressure colors, world/core views, finite cutoff and mobile layout.
+It never creates or advances another simulation session. Independent physical
+transport checks are in `scripts/validate-paper-core.py`.
+
+These checks establish this leading-core animation's correctness, not complete
+paper dynamics or M4 Max FPS. The same environment overrides documented below
+apply; live port-8080 checks require `SMOKE_ALLOW_LIVE=1`.
+
+## Legacy prescribed singularity illustration
+
+The former Gaussian UI has been replaced. Its old smoke script below describes
+that retired page and is not the current presentation acceptance command.
+
+`node tests/browser-smoke/singularity-live-smoke.mjs` (from the repository root)
+uses the real CUDA material-path and field endpoints with software WebGL2 against an isolated server
+at `http://127.0.0.1:18082`. Run under `/tmp/galaxy-science-validation.lock`,
+separately from GPU benchmarks. It never creates or advances physics sessions.
+It checks moving dye heads and interpolated displays, actual draws, bounded
+fences, scrubbing/playback/cutoff, field colors, optional instantaneous
+streamlines, world/core views and desktop/phone layout. Screenshots and JSON
+are saved; physical trajectory accuracy is checked separately by
+`scripts/validate-singularity-paths.py` against a world-coordinate ODE reference.
+The checks establish presentation correctness, not a Navier–Stokes result or
+Mac FPS. `SMOKE_BASE_URL`, `SMOKE_OUTPUT_DIR` and `PLAYWRIGHT_MODULE` work as below.
+Testing port8080 requires explicit `SMOKE_ALLOW_LIVE=1`.
+
 These tests run actual renderer shaders in headless Chromium. Playwright is
 pinned in `package-lock.json`.
 

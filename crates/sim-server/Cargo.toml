@@ -12,6 +12,7 @@ futures-util.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
 sim-core = { path = "../sim-core" }
 sim-cuda = { path = "../sim-cuda" }
 sim-lab = { path = "../sim-lab" }

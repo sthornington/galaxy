@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 project(sim_lab_cuda LANGUAGES CXX CUDA)
 find_package(CUDAToolkit REQUIRED)
-add_library(sim_lab_cuda STATIC aero.cu liquid.cu flip.cu)
+add_library(sim_lab_cuda STATIC aero.cu liquid.cu flip.cu singularity.cu paper_core.cu)
 # Keep this exact feature set shared with the production-equivalent native
 # validation harness. TEST_MAIN is deliberately absent from the library.
 set(SIM_LAB_FLIP_DEFINITIONS

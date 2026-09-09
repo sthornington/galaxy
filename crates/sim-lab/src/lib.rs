@@ -1,4 +1,6 @@
 //! Single-thread-owned CUDA solvers. Device state never crosses the web API.
+pub mod paper_core;
+pub mod singularity;
 pub use sim_lab_core::{AeroConfig, FlipConfig, LabConfig, LiquidConfig};
 
 use anyhow::{Result, bail, ensure};
