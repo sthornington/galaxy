@@ -5,7 +5,7 @@ import vm from 'node:vm';
 import { STUDIO_ROUTES, labModuleFromUrl, createStudioNavigation } from '../crates/sim-server/static/studio-nav.mjs';
 
 test('studio routes are same-origin and direct lab URLs select only supported modules', () => {
-  assert.deepEqual(STUDIO_ROUTES, { galaxy: '/', aero: '/lab/?module=aero', liquid: '/lab/?module=liquid', singularity: '/singularity/' });
+  assert.deepEqual(STUDIO_ROUTES, { galaxy: '/', aero: '/lab/?module=aero', liquid: '/lab/?module=liquid' });
   assert.equal(labModuleFromUrl('/lab/?module=liquid'), 'liquid');
   assert.equal(labModuleFromUrl('/lab/?module=aero'), 'aero');
   assert.equal(labModuleFromUrl('/lab/?module=unknown'), 'aero');
@@ -26,7 +26,6 @@ test('lab tabs and popstate change library selection without reloading or lifecy
   assert.equal(prevented, 1); assert.equal(pushed.length, 1); assert.equal(selected.at(-1), 'aero');
   links[2].click({ currentTarget: links[2], button: 0, metaKey: true, preventDefault: () => prevented++ });
   links[0].click({ currentTarget: links[0], button: 0, preventDefault: () => prevented++ });
-  links[3].click({ currentTarget: links[3], button: 0, preventDefault: () => prevented++ });
   assert.equal(prevented, 1, 'Modified clicks and cross-page Galaxy navigation retain browser behavior');
   windowImpl.location.href = 'http://spark:8080/lab/?module=liquid'; listeners.get('popstate')();
   assert.equal(selected.at(-1), 'liquid'); assert.equal(pushed.length, 1);

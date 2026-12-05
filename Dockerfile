@@ -1,4 +1,4 @@
-FROM nvcr.io/nvidia/pytorch:26.06-py3
+FROM nvcr.io/nvidia/pytorch:26.11-py3
 WORKDIR /opt/project/build/
 SHELL ["/bin/bash", "-c"]
 
@@ -66,7 +66,7 @@ RUN ARCH=$(dpkg --print-architecture) && \
   rm "git-delta_${GIT_DELTA_VERSION}_${ARCH}.deb"
 
 WORKDIR /home/sthornington
-ENV PATH="/home/sthornington/.local/bin:${PATH}"
+ENV PATH="/home/sthornington/.cargo/bin:/home/sthornington/.local/bin:${PATH}"
 
 RUN mkdir -p /home/sthornington/.claude && \
   echo '{"permissions":{"allow":[],"deny":[]},"bypassPermissions":true}' > /home/sthornington/.claude/settings.json && \
@@ -107,8 +107,13 @@ WORKDIR /galaxy
 # Install Claude
 RUN npm install -g @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}
 
-# Install codex
-RUN npm i -g @openai/codex
+# Install the native Codex release outside the bind-mounted ~/.codex directory.
+ARG CODEX_VERSION=0.173.0
+ENV PATH="/home/sthornington/.local/share/codex-cli/bin:${PATH}"
+RUN mkdir -p "$HOME/.local/share/codex-cli" && \
+    curl -fsSL --retry 3 "https://github.com/openai/codex/releases/download/rust-v${CODEX_VERSION}/codex-package-$(uname -m)-unknown-linux-musl.tar.gz" -o /tmp/codex.tar.gz && \
+    tar -xzf /tmp/codex.tar.gz -C "$HOME/.local/share/codex-cli" && \
+    rm /tmp/codex.tar.gz && codex --version
 
 EXPOSE 8080 8889
 

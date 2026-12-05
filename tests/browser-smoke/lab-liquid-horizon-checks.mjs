@@ -3,7 +3,7 @@
 import { diagnosticsView } from '../../crates/sim-server/static/lab/model.mjs';
 
 export const HORIZONS = Object.freeze({ 'drop-impact': 0.15, 'gravity-maze': 0.5, 'gravity-maze-flip': 0.5,
-  'drop-impact-flip': 0.15, 'capillary-drop-flip': 0.15 });
+  'drop-impact-flip': 0.30, 'capillary-drop-flip': 0.15 });
 export const HORIZON_BUDGET = 262144;
 
 export function capillaryMethodFailures(summary, uiText) {

@@ -16,7 +16,7 @@ test('liquid horizon acceptance rejects warnings, transient flags and missing di
   }
   assert(diagnosticFailures({ ...summary, diagnostics: {} }).length > 0);
   assert.deepEqual(HORIZONS, { 'drop-impact': 0.15, 'gravity-maze': 0.5, 'gravity-maze-flip': 0.5,
-    'drop-impact-flip': 0.15, 'capillary-drop-flip': 0.15 });
+    'drop-impact-flip': 0.30, 'capillary-drop-flip': 0.15 });
 });
 
 function capillarySummary(presetId = 'drop-impact-flip') {

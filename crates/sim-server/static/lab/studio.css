@@ -244,6 +244,7 @@ h3{
   border-left:1px solid #354453;
   border-radius:0}
 .view-footer{
+  pointer-events:none;
   position:absolute;
   left:22px;
   right:22px;

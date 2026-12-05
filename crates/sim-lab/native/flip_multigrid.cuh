@@ -1,17 +1,49 @@
-// Optional test-only SPD aggregation V-cycle. Included inside flip.cu's
+// Symmetric aggregation V-cycle for the pressure preconditioner. Included inside flip.cu's
 // anonymous namespace after the authoritative fine pressure kernels.
 // No rediscretization: every coarse matrix is P^T A P on free pressure DOFs.
 constexpr double MG_OMEGA=2.0/3.0;
+// Two Chebyshev-Jacobi weights for normalized eigenvalues in [0.5, 2].
+// Reverse their order after coarse correction so the cycle stays symmetric.
+constexpr double MG_FIRST=1.0/(1.25+.75*.7071067811865475);
+constexpr double MG_SECOND=1.0/(1.25-.75*.7071067811865475);
+// Positive scaling strengthens piecewise-constant coarse corrections while
+// preserving the positive coarse term in the symmetric preconditioner.
+constexpr double MG_COARSE_WEIGHT=1.7;
+constexpr unsigned MG_TILE_THRESHOLD=8192;
 constexpr unsigned MG_COARSE_LIMIT=64,MG_COARSE_SWEEPS=64;
+// With midpoint air boundaries these are integers. Each of fewer than 3*N
+// grid faces contributes at most two to any aggregate diagonal.
+static_assert(6ull*MAX_CELLS < (1ull<<24), "FP32 must represent every aggregate coefficient exactly");
+#if defined(LAB_FLIP_OCCUPIED_SURFACE)
+using MgCoefficient = float;
+#else
+using MgCoefficient = double;
+#endif
 struct MgLevel {
     int nx,ny,nz;unsigned nc;
-    double *diagonal,*inverse_diagonal,*edge[3],*rhs,*x,*temporary;
+    MgCoefficient *diagonal,*edge[3];
+    double *inverse_diagonal,*rhs,*x,*temporary;
     unsigned* component;
+    unsigned* tiles;
+    uint16_t* stencil;
 };
 __host__ __device__ unsigned mg_index(int x,int y,int z,MgLevel l){return unsigned(x+l.nx*(y+l.ny*z));}
 __host__ __device__ void mg_coords(unsigned i,MgLevel l,int& x,int& y,int& z){x=int(i%l.nx);i/=l.nx;y=int(i%l.ny);z=int(i/l.ny);}
 __host__ __device__ unsigned mg_parent(unsigned i,MgLevel fine,MgLevel coarse){int x,y,z;mg_coords(i,fine,x,y,z);return mg_index(x/2,y/2,z/2,coarse);}
+// The fine MAC operator has unit off-diagonals and an integer diagonal
+// with midpoint air boundaries. Pack the six free neighbours and diagonal.
+__device__ double mg_fine_product(unsigned i,unsigned row,const double* x,unsigned sy,unsigned sz){
+    double value=double(row>>6)*x[i];
+    if(row&1u)value-=x[i-1];
+    if(row&2u)value-=x[i+1];
+    if(row&4u)value-=x[i-sy];
+    if(row&8u)value-=x[i+sy];
+    if(row&16u)value-=x[i-sz];
+    if(row&32u)value-=x[i+sz];
+    return value;
+}
 __device__ double mg_product(unsigned i,MgLevel l,const double* x){
+    if(l.stencil)return mg_fine_product(i,l.stencil[i],x,l.nx,l.nx*l.ny);
     if(l.diagonal[i]==0)return 0;
     int xx,yy,zz;mg_coords(i,l,xx,yy,zz);double value=l.diagonal[i]*x[i];
     if(xx+1<l.nx)value-=l.edge[0][i]*x[i+1];
@@ -34,6 +66,14 @@ __global__ void mg_fine_matrix(Params p,Fields f,MgLevel l){
     for(int d=0;d<3;d++){
         unsigned j=i+stride[d];bool adjacent=coordinate[d]+1<extent[d];
         l.edge[d][i]=active&&adjacent&&f.fluid[j]&&!pinned(j,f)?1:0;
+    }
+    if(l.stencil){
+        unsigned row=unsigned(l.diagonal[i])<<6;
+        if(active)for(int d=0;d<3;d++){
+            if(coordinate[d]>0&&f.fluid[i-stride[d]]&&!pinned(i-stride[d],f))row|=1u<<(2*d);
+            if(l.edge[d][i])row|=2u<<(2*d);
+        }
+        l.stencil[i]=row;
     }
 }
 __global__ void mg_aggregate_labels(MgLevel fine,MgLevel coarse){
@@ -70,18 +110,37 @@ __global__ void mg_aggregate_matrix(MgLevel fine,MgLevel coarse,unsigned* flags)
     }
     coarse.diagonal[i]=diagonal;coarse.inverse_diagonal[i]=diagonal>0?1.0/diagonal:0;for(int d=0;d<3;d++)coarse.edge[d][i]=weight[d];
 }
+// A tile may contain only air after a moving interface leaves it. Clear
+// its old work vectors during setup, then skip it throughout this solve.
+__global__ void mg_pack_tiles(MgLevel l){
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    bool active=i<l.nc&&l.diagonal[i]>0;
+    if(i<l.nc&&!active){l.x[i]=0;l.temporary[i]=0;}
+    if(__syncthreads_or(active)&&threadIdx.x==0){
+        unsigned slot=atomicAdd(l.tiles+gridDim.x,1u);
+        l.tiles[slot]=blockIdx.x;
+    }
+}
+__device__ unsigned mg_work_row(MgLevel l){
+    unsigned tile=blockIdx.x;
+    if(l.tiles){
+        if(tile>=l.tiles[gridDim.x])return l.nc;
+        tile=l.tiles[tile];
+    }
+    return tile*blockDim.x+threadIdx.x;
+}
 __device__ bool mg_skip(const Scalar* state){return state&&(state->converged||state->invalid);}
 __global__ void mg_zero_smooth(MgLevel l,const Scalar* state){
     if(mg_skip(state))return;
-    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;if(i<l.nc)l.x[i]=l.diagonal[i]>0?MG_OMEGA*l.rhs[i]*l.inverse_diagonal[i]:0;
+    unsigned i=mg_work_row(l);if(i<l.nc)l.x[i]=l.diagonal[i]>0?MG_FIRST*l.rhs[i]*l.inverse_diagonal[i]:0;
 }
-__global__ void mg_smooth(MgLevel l,const double* x,double* output,const Scalar* state){
+__global__ void mg_smooth(MgLevel l,const double* x,double* output,const Scalar* state,double weight){
     if(mg_skip(state))return;
-    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;if(i<l.nc)output[i]=l.diagonal[i]>0?x[i]+MG_OMEGA*(l.rhs[i]-mg_product(i,l,x))*l.inverse_diagonal[i]:0;
+    unsigned i=mg_work_row(l);if(i<l.nc)output[i]=l.diagonal[i]>0?x[i]+weight*(l.rhs[i]-mg_product(i,l,x))*l.inverse_diagonal[i]:0;
 }
 __global__ void mg_restrict(MgLevel fine,MgLevel coarse,const Scalar* state){
     if(mg_skip(state))return;
-    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=coarse.nc)return;double sum=0;
+    unsigned i=mg_work_row(coarse);if(i>=coarse.nc)return;double sum=0;
     if(coarse.diagonal[i]>0){
         int x,y,z;mg_coords(i,coarse,x,y,z);
         for(int dz=0;dz<2;dz++)for(int dy=0;dy<2;dy++)for(int dx=0;dx<2;dx++){
@@ -93,9 +152,9 @@ __global__ void mg_restrict(MgLevel fine,MgLevel coarse,const Scalar* state){
 }
 __global__ void mg_prolong(MgLevel fine,MgLevel coarse,const Scalar* state){
     if(mg_skip(state))return;
-    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=fine.nc)return;
+    unsigned i=mg_work_row(fine);if(i>=fine.nc)return;
     unsigned parent=mg_parent(i,fine,coarse);
-    fine.x[i]=fine.diagonal[i]>0?fine.temporary[i]+(coarse.diagonal[parent]>0?coarse.x[parent]:0):0;
+    fine.x[i]=fine.diagonal[i]>0?fine.temporary[i]+(coarse.diagonal[parent]>0?MG_COARSE_WEIGHT*coarse.x[parent]:0):0;
 }
 __global__ void mg_coarse_solve(MgLevel l,const Scalar* state){
     // The same immutable per-iteration Scalar is read by every thread. This
@@ -120,7 +179,10 @@ __global__ void mg_coarse_solve(MgLevel l,const Scalar* state){
     if(i<l.nc)l.x[i]=x[i];
 }
 struct MgStorage {
-    Buffer<double> diagonal,inverse_diagonal,edges[3],rhs,x,temporary;Buffer<unsigned> component;
+    Buffer<MgCoefficient> diagonal,edges[3];
+    Buffer<double> inverse_diagonal,rhs,x,temporary;
+    Buffer<unsigned> component,tiles;
+    Buffer<uint16_t> stencil;
 };
 struct MgHierarchy {
     std::vector<std::unique_ptr<MgStorage>> storage;std::vector<MgLevel> levels;
@@ -132,11 +194,19 @@ struct MgHierarchy {
         // when occupied cells, components, gauges and coarse masks change.
         for(unsigned level=0;;level++){
             require(level<24,"FLIP multigrid level bound exceeded");unsigned nc=unsigned(uint64_t(nx)*ny*nz);
-            uint64_t next_bytes=bytes+uint64_t(nc)*(level==0?52:68);
+            unsigned tile_words=nc>=MG_TILE_THRESHOLD?(nc+BLOCK-1)/BLOCK+1:0;
+            bool packed=false;
+#if defined(LAB_FLIP_OCCUPIED_SURFACE)
+            packed=level==0;
+#endif
+            const uint64_t row_bytes=4*sizeof(MgCoefficient)+sizeof(unsigned)+(level==0?2:4)*sizeof(double);
+            const uint64_t next_bytes=bytes+uint64_t(nc)*(row_bytes+(packed?sizeof(uint16_t):0))+tile_words*sizeof(unsigned);
             require(next_bytes<=256ull*1024*1024,"FLIP multigrid memory exceeds256MiB");bytes=next_bytes;
             auto data=std::make_unique<MgStorage>();data->diagonal.alloc(nc);data->inverse_diagonal.alloc(nc);for(auto& edge:data->edges)edge.alloc(nc);data->temporary.alloc(nc);data->component.alloc(nc);
+            if(tile_words)data->tiles.alloc(tile_words);
+            if(packed)data->stencil.alloc(nc);
             if(level){data->rhs.alloc(nc);data->x.alloc(nc);}
-            levels.push_back({nx,ny,nz,nc,data->diagonal.p,data->inverse_diagonal.p,{data->edges[0].p,data->edges[1].p,data->edges[2].p},level?data->rhs.p:f.residual,level?data->x.p:f.z,data->temporary.p,data->component.p});
+            levels.push_back({nx,ny,nz,nc,data->diagonal.p,{data->edges[0].p,data->edges[1].p,data->edges[2].p},data->inverse_diagonal.p,level?data->rhs.p:f.residual,level?data->x.p:f.z,data->temporary.p,data->component.p,data->tiles.p,data->stencil.p});
             storage.push_back(std::move(data));if(nc<=MG_COARSE_LIMIT)break;nx=(nx+1)/2;ny=(ny+1)/2;nz=(nz+1)/2;
         }
     }
@@ -147,20 +217,31 @@ struct MgHierarchy {
             mg_aggregate_labels<<<blocks,BLOCK,0,stream>>>(levels[k-1],levels[k]);
             mg_aggregate_matrix<<<blocks,BLOCK,0,stream>>>(levels[k-1],levels[k],f.flags);
         }
+        for(auto l:levels)if(l.tiles){
+            unsigned blocks=(l.nc+BLOCK-1)/BLOCK;
+            check(cudaMemsetAsync(l.tiles+blocks,0,sizeof(unsigned),stream),"clear multigrid tile count");
+            mg_pack_tiles<<<blocks,BLOCK,0,stream>>>(l);
+        }
         builds++;
     }
     void cycle(size_t level=0,const Scalar* state=nullptr){
         MgLevel l=levels[level];unsigned blocks=(l.nc+BLOCK-1)/BLOCK;
         if(level+1==levels.size()){mg_coarse_solve<<<1,BLOCK,0,stream>>>(l,state);return;}
         mg_zero_smooth<<<blocks,BLOCK,0,stream>>>(l,state);
-        mg_smooth<<<blocks,BLOCK,0,stream>>>(l,l.x,l.temporary,state);
+        mg_smooth<<<blocks,BLOCK,0,stream>>>(l,l.x,l.temporary,state,MG_SECOND);
         MgLevel coarse=levels[level+1];mg_restrict<<<(coarse.nc+BLOCK-1)/BLOCK,BLOCK,0,stream>>>(l,coarse,state);
         cycle(level+1,state);
         mg_prolong<<<blocks,BLOCK,0,stream>>>(l,coarse,state);
-        mg_smooth<<<blocks,BLOCK,0,stream>>>(l,l.x,l.temporary,state);
-        mg_smooth<<<blocks,BLOCK,0,stream>>>(l,l.temporary,l.x,state);
+        mg_smooth<<<blocks,BLOCK,0,stream>>>(l,l.x,l.temporary,state,MG_SECOND);
+        mg_smooth<<<blocks,BLOCK,0,stream>>>(l,l.temporary,l.x,state,MG_FIRST);
     }
 };
+// Exercise the stencil that feeds the Krylov iterations against the
+// independently assembled FP64 fine operator in the native algebra probe.
+__global__ void mg_probe_product(MgLevel level,const double* x,double* product){
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<level.nc)product[i]=mg_product(i,level,x);
+}
 struct MgProbeMetrics {
     double galerkin_error=0,fine_operator_error=0,symmetry_error=0,linearity_error=0,min_rayleigh=INFINITY;
     uint64_t free_rows=0,omitted_rows=0;bool repeat_bytes_equal=false;
@@ -168,7 +249,7 @@ struct MgProbeMetrics {
 MgProbeMetrics mg_probe(MgHierarchy& hierarchy,Params p,Fields f){
     struct HostLevel {MgLevel level;std::vector<double> diagonal,edge[3];std::vector<unsigned> component;};
     std::vector<HostLevel> host;host.reserve(hierarchy.levels.size());
-    auto read=[&](double* source,unsigned n){std::vector<double> out(n);check(cudaMemcpyAsync(out.data(),source,n*sizeof(double),cudaMemcpyDeviceToHost,hierarchy.stream),"read multigrid probe");check(cudaStreamSynchronize(hierarchy.stream),"synchronize multigrid probe");return out;};
+    auto read=[&](auto* source,unsigned n){using Value=std::remove_pointer_t<decltype(source)>;std::vector<Value> out(n);check(cudaMemcpyAsync(out.data(),source,n*sizeof(Value),cudaMemcpyDeviceToHost,hierarchy.stream),"read multigrid probe");check(cudaStreamSynchronize(hierarchy.stream),"synchronize multigrid probe");return std::vector<double>(out.begin(),out.end());};
     for(auto level:hierarchy.levels){
         HostLevel h;h.level=level;h.diagonal=read(level.diagonal,level.nc);for(int d=0;d<3;d++)h.edge[d]=read(level.edge[d],level.nc);
         h.component.resize(level.nc);check(cudaMemcpyAsync(h.component.data(),level.component,level.nc*sizeof(unsigned),cudaMemcpyDeviceToHost,hierarchy.stream),"read multigrid components");check(cudaStreamSynchronize(hierarchy.stream),"synchronize multigrid components");host.push_back(std::move(h));
@@ -202,6 +283,12 @@ MgProbeMetrics mg_probe(MgHierarchy& hierarchy,Params p,Fields f){
     check(cudaMemcpyAsync(f.search,a.data(),p.nc*sizeof(double),cudaMemcpyHostToDevice,hierarchy.stream),"upload fine multigrid operator probe");
     apply_matrix<<<(p.nc+BLOCK-1)/BLOCK,BLOCK,0,hierarchy.stream>>>(p,f,f.search,f.product);auto actual=read(f.product,p.nc);
     for(unsigned i=0;i<p.nc;i++){double expected=product(host[0],i,a);result.fine_operator_error=std::max(result.fine_operator_error,std::abs(expected-actual[i])/std::max(1.0,std::abs(expected)));}
+    mg_probe_product<<<(p.nc+BLOCK-1)/BLOCK,BLOCK,0,hierarchy.stream>>>(hierarchy.levels[0],f.search,f.product);
+    auto packed_product=read(f.product,p.nc);
+    for(unsigned i=0;i<p.nc;i++){
+        double error=std::abs(packed_product[i]-actual[i])/std::max(1.0,std::abs(actual[i]));
+        result.fine_operator_error=std::max(result.fine_operator_error,error);
+    }
     auto apply=[&](const std::vector<double>& rhs){check(cudaMemcpyAsync(f.residual,rhs.data(),p.nc*sizeof(double),cudaMemcpyHostToDevice,hierarchy.stream),"upload multigrid RHS probe");hierarchy.cycle();return read(f.z,p.nc);};
     auto ma=apply(a),mb=apply(b),mc=apply(combination),repeat=apply(a);
     result.repeat_bytes_equal=std::memcmp(ma.data(),repeat.data(),p.nc*sizeof(double))==0;

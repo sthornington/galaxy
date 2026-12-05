@@ -20,7 +20,8 @@ const [frameBytes, summaryBytes] = await Promise.all([readFile(framePath), readF
 const summary = JSON.parse(summaryBytes.toString('utf8'));
 assert(summary.config && summary.module === 'liquid' && summary.bounds_m?.length === 6, 'SUMMARY_FILE must contain the captured liquid LabSummary object');
 const sources = new Map();
-for (const name of ['renderer', 'model', 'math', 'surface', 'gpu-queue', 'protocol']) {
+for (const name of ['renderer', 'model', 'math', 'surface', 'gpu-queue', 'protocol', 'interface', 'playback']) {
+  if (['interface', 'playback'].includes(name)) { try { await access(join(labDirectory, `${name}.mjs`)); } catch { continue; } }
   sources.set(`/lab/${name}.mjs`, { path: join(labDirectory, `${name}.mjs`), bytes: await readFile(join(labDirectory, `${name}.mjs`)) });
 }
 sources.set('/viewer-shared.mjs', { path: join(dirname(labDirectory), 'viewer-shared.mjs'), bytes: await readFile(join(dirname(labDirectory), 'viewer-shared.mjs')) });
@@ -39,7 +40,10 @@ const report = {
   captures: [], errors: [], console: [], requests: [], graphics: [],
 };
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE ?? 'playwright');
-const browser = await chromium.launch({ args: ['--no-sandbox', '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
+const graphics = process.env.LAB_HARDWARE_WEBGL === '1'
+  ? ['--ignore-gpu-blocklist', '--disable-software-rasterizer', '--use-angle=vulkan', '--enable-features=Vulkan', '--disable-vulkan-surface']
+  : ['--use-angle=swiftshader', '--enable-unsafe-swiftshader'];
+const browser = await chromium.launch({ args: ['--no-sandbox', '--use-gl=angle', ...graphics] });
 let page;
 try {
   page = await browser.newPage({ viewport: { width: 1120, height: 720 }, deviceScaleFactor: 1 });

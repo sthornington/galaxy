@@ -98,27 +98,6 @@ See the [studio guide](docs/NUMERICAL_STUDIO.md),
 [airflow method and measurements](docs/AERODYNAMICS.md), and
 [liquid method and validation limits](docs/LIQUIDS.md).
 
-## Singularity explorer
-
-The **Singularity** tab at `/singularity/` animates the **computed paper inner
-core**: nonlinear profile construction on the Spark, CUDA material trajectories,
-and WebGL2 heads/trails with interpolation on the Mac. Particles contract
-radially and move axially in the computed field; this is no longer the Gaussian
-illustration. The growing fixed-origin axial velocity is shown beside the
-remaining-time clock and logarithmic history plot.
-
-Controls include autoplay/pause/scrubbing, detail, signed axial velocity,
-logarithmic speed and pressure colors, core-following and fixed-time-scale
-views. The radial display magnification of `sqrt(Lambda)=10^9` is explicit.
-Playback stops at finite `S=80`, not at a floating-point infinity.
-
-This is **not the complete corrected Navier–Stokes paper solution**: outer
-matching, oscillatory corrections and smooth forcing remain absent. The
-unrepresentably small swirl is explicitly omitted from this finite-window
-meridional transport approximation. No Gaussian fallback or independent PDE
-evolution is claimed. See [the animated demo and validation](docs/paper-core-demo.md)
-and [the full reconstruction's remaining gates](docs/navier-stokes-reconstruction.md).
-
 ## Run
 
 ```bash

@@ -108,7 +108,7 @@ __device__ __forceinline__ int gravity_prefix(const std::uint64_t* keys, const i
   return ka == kb ? 64 + __clz(static_cast<unsigned>(a ^ b)) : __clzll(ka ^ kb);
 }
 
-struct RadixRange { int first, last, split, prefix; };
+struct RadixRange { int first, last, split; };
 
 __device__ __forceinline__ RadixRange gravity_radix_range(const std::uint64_t* keys,
     const int* starts, const int count, const int index) {
@@ -132,7 +132,7 @@ __device__ __forceinline__ RadixRange gravity_radix_range(const std::uint64_t* k
     if (candidate < last && gravity_prefix(keys, starts, count, first, candidate) > common)
       split = candidate;
   } while (step > 1);
-  return {first, last, split, common};
+  return {first, last, split};
 }
 
 // Discover maximal prefix subtrees with <=32 sources without allocating a
@@ -155,7 +155,7 @@ struct GravityLeafPredicate {
 
 __global__ void build_gravity_topology(const std::uint64_t* keys, const int* starts,
     const int source_count, const int leaf_count, GravityTreeNode* nodes,
-    int* parents, int* right_children, int* levels) {
+    int* parents, int* right_children, int* arrivals) {
   const int index = blockIdx.x * blockDim.x + threadIdx.x;
   if (index >= leaf_count - 1) return;
   const auto range = gravity_radix_range(keys, starts, leaf_count, index);
@@ -167,7 +167,7 @@ __global__ void build_gravity_topology(const std::uint64_t* keys, const int* sta
   nodes[index].end = range.last + 1 < leaf_count ? starts[range.last + 1] : source_count;
   parents[left] = index; parents[right] = index;
   right_children[index] = right;
-  levels[index] = range.prefix;
+  arrivals[index] = 0;
 }
 
 __global__ void build_gravity_escapes(GravityTreeNode* nodes, const int* parents,
@@ -185,10 +185,7 @@ __global__ void build_gravity_escapes(GravityTreeNode* nodes, const int* parents
   nodes[index].escape = node_count;
 }
 
-__global__ void merge_gravity_level(GravityTreeNode* nodes, const int* right_children,
-                                   const int* levels, const int count, const int level) {
-  const std::uint32_t slot = blockIdx.x * blockDim.x + threadIdx.x;
-  if (slot >= count || levels[slot] != level) return;
+__device__ void merge_gravity_children(GravityTreeNode* nodes, const int* right_children, int slot) {
   const GravityTreeNode a = nodes[nodes[slot].left], b = nodes[right_children[slot]];
   GravityTreeNode out = nodes[slot];
   if (!(a.com_mass.w > 0.0f)) { out.com_mass = b.com_mass; out.lower = b.lower; out.upper = b.upper; nodes[slot] = out; return; }
@@ -200,6 +197,21 @@ __global__ void merge_gravity_level(GravityTreeNode* nodes, const int* right_chi
   out.lower = make_float4(fminf(a.lower.x, b.lower.x), fminf(a.lower.y, b.lower.y), fminf(a.lower.z, b.lower.z), fminf(a.lower.w, b.lower.w));
   out.upper = make_float4(fmaxf(a.upper.x, b.upper.x), fmaxf(a.upper.y, b.upper.y), fmaxf(a.upper.z, b.upper.z), fmaxf(a.upper.w, b.upper.w));
   nodes[slot] = out;
+}
+
+// Each leaf publishes its subtree up the radix tree. The second child to
+// arrive acquires its sibling's writes and merges in fixed left/right order.
+__global__ void refit_gravity_tree(GravityTreeNode* nodes, const int* parents,
+                                  const int* right_children, int* arrivals, const int leaves) {
+  const int leaf = blockIdx.x * blockDim.x + threadIdx.x;
+  if (leaf >= leaves) return;
+  int node = leaves - 1 + leaf;
+  while (node != 0) {
+    node = parents[node];
+    cuda::atomic_ref<int, cuda::thread_scope_device> ready(arrivals[node]);
+    if (ready.fetch_add(1, cuda::memory_order_acq_rel) == 0) return;
+    merge_gravity_children(nodes, right_children, node);
+  }
 }
 
 int build_global_gravity_tree(DeviceState* state, char* error_buffer, const std::size_t error_buffer_len) {
@@ -225,7 +237,7 @@ int build_global_gravity_tree(DeviceState* state, char* error_buffer, const std:
       state->gravity_keys, state->short_sorted_particle_indices);
   try {
     // Stable ordering also makes equal Morton keys deterministic across builds.
-    thrust::stable_sort_by_key(thrust::cuda::par.on(state->compute_stream),
+    thrust::stable_sort_by_key(state->thrust_policy(),
         thrust::device_pointer_cast(state->gravity_keys), thrust::device_pointer_cast(state->gravity_keys + count),
         thrust::device_pointer_cast(state->short_sorted_particle_indices));
   } catch (const std::exception& error) { fill_error(error_buffer, error_buffer_len, error.what()); return 1; }
@@ -257,7 +269,7 @@ int build_global_gravity_tree(DeviceState* state, char* error_buffer, const std:
   }
   find_gravity_leaf_ranges<<<blocks, threads, 0, state->compute_stream>>>(state->gravity_keys, count, state->gravity_leaf_sizes);
   const auto leaves_begin = thrust::device_pointer_cast(state->gravity_leaf_starts);
-  const auto leaves_end = thrust::copy_if(thrust::cuda::par.on(state->compute_stream),
+  const auto leaves_end = thrust::copy_if(state->thrust_policy(),
       thrust::counting_iterator<int>(0), thrust::counting_iterator<int>(count), leaves_begin,
       GravityLeafPredicate{state->gravity_leaf_sizes});
   const auto leaf_count = static_cast<std::uint32_t>(leaves_end - leaves_begin);
@@ -269,7 +281,7 @@ int build_global_gravity_tree(DeviceState* state, char* error_buffer, const std:
     cudaFree(state->gravity_leaf_centers); state->gravity_leaf_centers = nullptr;
     cudaFree(state->gravity_parents); state->gravity_parents = nullptr;
     cudaFree(state->gravity_right); state->gravity_right = nullptr;
-    cudaFree(state->gravity_levels); state->gravity_levels = nullptr;
+    cudaFree(state->gravity_arrivals); state->gravity_arrivals = nullptr;
     const auto capacity = std::min(count, leaf_count + leaf_count / 8 + 16);
     if (cudaMalloc(reinterpret_cast<void**>(&state->gravity_nodes), sizeof(GravityTreeNode) * (2u * capacity - 1u)) != cudaSuccess ||
         cudaMalloc(reinterpret_cast<void**>(&state->gravity_leaf_centers), sizeof(double3) * capacity) != cudaSuccess) {
@@ -281,7 +293,7 @@ int build_global_gravity_tree(DeviceState* state, char* error_buffer, const std:
     const auto capacity = state->gravity_allocation_capacity;
     if (cudaMalloc(reinterpret_cast<void**>(&state->gravity_parents), sizeof(int) * (2u * capacity - 1u)) != cudaSuccess ||
         cudaMalloc(reinterpret_cast<void**>(&state->gravity_right), sizeof(int) * capacity) != cudaSuccess ||
-        cudaMalloc(reinterpret_cast<void**>(&state->gravity_levels), sizeof(int) * capacity) != cudaSuccess) {
+        cudaMalloc(reinterpret_cast<void**>(&state->gravity_arrivals), sizeof(int) * capacity) != cudaSuccess) {
       fill_error(error_buffer, error_buffer_len, "gravity topology allocation failed"); return 1;
     }
   }
@@ -296,12 +308,9 @@ int build_global_gravity_tree(DeviceState* state, char* error_buffer, const std:
   if (leaf_count > 1) {
     const int internal_blocks = (leaf_count - 1 + threads - 1) / threads;
     build_gravity_topology<<<internal_blocks, threads, 0, state->compute_stream>>>(state->gravity_keys, state->gravity_leaf_starts,
-        count, leaf_count, state->gravity_nodes, state->gravity_parents, state->gravity_right, state->gravity_levels);
-    // Prefix length strictly increases down the radix tree; level kernels
-    // provide an explicit visibility barrier without publication races.
-    for (int level = 95; level >= 0; --level)
-      merge_gravity_level<<<internal_blocks, threads, 0, state->compute_stream>>>(state->gravity_nodes,
-          state->gravity_right, state->gravity_levels, leaf_count - 1, level);
+        count, leaf_count, state->gravity_nodes, state->gravity_parents, state->gravity_right, state->gravity_arrivals);
+    refit_gravity_tree<<<(leaf_count + threads - 1) / threads, threads, 0, state->compute_stream>>>(
+        state->gravity_nodes, state->gravity_parents, state->gravity_right, state->gravity_arrivals, leaf_count);
   }
   build_gravity_escapes<<<(2 * leaf_count - 1 + threads - 1) / threads, threads, 0, state->compute_stream>>>(
       state->gravity_nodes, state->gravity_parents, state->gravity_right, 2 * leaf_count - 1);

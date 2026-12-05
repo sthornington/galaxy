@@ -1,10 +1,8 @@
 //! Single-thread-owned CUDA solvers. Device state never crosses the web API.
-pub mod paper_core;
-pub mod singularity;
 pub use sim_lab_core::{AeroConfig, FlipConfig, LabConfig, LiquidConfig};
 
 use anyhow::{Result, bail, ensure};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -127,6 +125,16 @@ struct FlipDiagnostics {
     curvature_estimator_disagreement_cells: u64,
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct DropVolumeDiagnostics {
+    raw_relative_error: f64,
+    max_abs_raw_relative_error: f64,
+    phi_offset_m: f64,
+    volume_change_m3: f64,
+    net_volume_change_m3: f64,
+}
+
 fn flip_warnings(d: &FlipDiagnostics, c: &FlipConfig) -> Vec<String> {
     let mut warnings = Vec::new();
     if d.status_flags & 2048 != 0 || d.pressure_relative_residual > c.pressure_tolerance {
@@ -136,7 +144,10 @@ fn flip_warnings(d: &FlipDiagnostics, c: &FlipConfig) -> Vec<String> {
         || d.relative_volume_error.abs() > c.volume_warning_fraction
         || d.relative_interface_volume_error.abs() > c.volume_warning_fraction
     {
-        warnings.push("Reconstructed liquid-volume drift exceeded its configured limit; marker-inventory and geometric interface volumes are checked separately, and exact marker mass does not establish either conservation result.".into());
+        warnings.push(format!(
+            "The trial exceeded the {:.3}% liquid-volume drift limit.",
+            100.0 * c.volume_warning_fraction
+        ));
     }
     if d.status_flags & 8192 != 0 || d.last_dt_s * d.max_divergence_s_inv.abs() > 1e-4 {
         warnings.push(
@@ -150,10 +161,10 @@ fn flip_warnings(d: &FlipDiagnostics, c: &FlipConfig) -> Vec<String> {
         warnings.push("Adaptive timestep allowance exhausted; the projection solver retained only the accepted physical prefix.".into());
     }
     if d.status_flags & 32768 != 0 {
-        warnings.push("Closed-system total energy (including reconstructed surface energy when capillarity is enabled) exceeded its numerical allowance; the solver rejected the energy-increasing trial.".into());
+        warnings.push("Simulated total energy (including reconstructed surface energy when capillarity is enabled) exceeded its allowance after accounting for external work; the solver rejected the energy-increasing trial.".into());
     }
     if d.status_flags & 65536 != 0 {
-        warnings.push("Capillary interface reconstruction is unresolved or nonfinite; the solver rejected the trial rather than inventing curvature.".into());
+        warnings.push("The solver could not advance the liquid surface. The last accepted state was retained.".into());
     }
     let other = d.status_flags & !(2048 | 4096 | 8192 | 32768 | 65536 | 8 | 64);
     if other != 0 {
@@ -242,6 +253,20 @@ unsafe extern "C" {
         error: *mut c_char,
         capacity: usize,
     ) -> c_int;
+    fn lab_liquid_impulse(
+        handle: *mut c_void,
+        center: *const f64,
+        direction: *const f64,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> c_int;
+    fn lab_flip_impulse(
+        handle: *mut c_void,
+        center: *const f64,
+        direction: *const f64,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> c_int;
     fn lab_liquid_advance(
         handle: *mut c_void,
         steps: u32,
@@ -291,6 +316,12 @@ unsafe extern "C" {
         error: *mut c_char,
         capacity: usize,
     ) -> c_int;
+    fn lab_flip_drop_volume(
+        handle: *mut c_void,
+        out: *mut DropVolumeDiagnostics,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> c_int;
     fn lab_flip_sample(
         handle: *mut c_void,
         capacity: u32,
@@ -298,6 +329,13 @@ unsafe extern "C" {
         written: *mut u32,
         error: *mut c_char,
         error_capacity: usize,
+    ) -> c_int;
+    fn lab_flip_surface(
+        handle: *mut c_void,
+        out: *mut u8,
+        cells: usize,
+        error: *mut c_char,
+        capacity: usize,
     ) -> c_int;
     fn lab_flip_destroy(handle: *mut c_void);
     fn lab_flip_geometry(
@@ -340,7 +378,7 @@ impl std::fmt::Display for LabAdvanceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{}; actual CUDA clock {} s / {} completed steps (field diagnostics may be invalid)",
+            "{}; actual CUDA clock {} s / {} completed steps",
             self.error, self.time_s, self.completed_steps
         )
     }
@@ -373,7 +411,8 @@ fn flip_details(c: &FlipConfig, d: &FlipDiagnostics) -> BTreeMap<String, Value> 
         "multigrid_pre_sweeps":2,"multigrid_post_sweeps":2,
         "multigrid_jacobi_weight":2.0/3.0,"multigrid_coarse_sweeps":64,
         "transfer_scheme":"quadratic_apic","advection_scheme":"rt0_projected_midpoint",
-        "pressure_surface":"occupied_cell_faces","kinetic_energy_includes_affine":true,
+        "pressure_surface":if c.surface_tension_n_m > 0.0 {"level_set_with_occupied_surface_cells"} else {"occupied_cell_faces"},
+        "kinetic_energy_includes_affine":true,
         "compressibility_model":"incompressible","density_is_prescribed":true,"mach_applicable":false,
         "projection_diagnostics_epoch":"last_projected_grid",
         "volume_reconstruction":"clamped_normalized_cic_marker_inventory",
@@ -483,6 +522,36 @@ fn status(code: c_int, error: &[c_char]) -> Result<()> {
     Ok(())
 }
 
+/// A local velocity kick in world coordinates. The solver sets its radius and strength.
+#[derive(Debug, Copy, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiquidImpulse {
+    pub center_m: [f64; 3],
+    pub direction: [f64; 3],
+}
+
+impl LiquidImpulse {
+    pub fn validate(&self, config: &LabConfig) -> Result<()> {
+        ensure!(
+            !matches!(config, LabConfig::Aero(_)),
+            "impulses require a liquid session"
+        );
+        let bounds = config.bounds_m();
+        for (axis, value) in self.center_m.iter().enumerate() {
+            ensure!(
+                (bounds[axis]..=bounds[axis + 3]).contains(value),
+                "impulse outside liquid domain"
+            );
+        }
+        let norm2: f64 = self.direction.iter().map(|x| x * x).sum();
+        ensure!(
+            (norm2 - 1.0).abs() <= 1e-4,
+            "impulse requires a unit direction"
+        );
+        Ok(())
+    }
+}
+
 /// Not Send/Sync: create, operate, and destroy on the same dedicated owner thread.
 pub struct GpuLab {
     handle: NonNull<c_void>,
@@ -514,6 +583,25 @@ impl GpuLab {
     }
     pub fn config(&self) -> &LabConfig {
         &self.config
+    }
+    pub fn impulse(&mut self, impulse: LiquidImpulse) -> Result<()> {
+        impulse.validate(&self.config)?;
+        let apply = match &self.config {
+            LabConfig::Liquid(_) => lab_liquid_impulse,
+            LabConfig::LiquidFlip(_) => lab_flip_impulse,
+            LabConfig::Aero(_) => bail!("impulses require a liquid session"),
+        };
+        let mut error = [0; 2048];
+        let code = unsafe {
+            apply(
+                self.handle.as_ptr(),
+                impulse.center_m.as_ptr(),
+                impulse.direction.as_ptr(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        status(code, &error)
     }
     pub fn advance(&mut self, steps: u32) -> Result<LabDiagnostics> {
         ensure!((1..=1024).contains(&steps), "batch steps must be 1..=1024");
@@ -762,6 +850,35 @@ impl GpuLab {
                         "inconsistent independent interface-volume diagnostics"
                     );
                 }
+                let mut fields = flip_details(c, &d);
+                if c.scenario == 3 && c.surface_tension_n_m > 0.0 {
+                    let mut v = DropVolumeDiagnostics::default();
+                    let code = unsafe {
+                        lab_flip_drop_volume(
+                            self.handle.as_ptr(),
+                            &mut v,
+                            error.as_mut_ptr(),
+                            error.len(),
+                        )
+                    };
+                    status(code, &error)?;
+                    finite(&[
+                        v.raw_relative_error,
+                        v.max_abs_raw_relative_error,
+                        v.phi_offset_m,
+                        v.volume_change_m3,
+                        v.net_volume_change_m3,
+                    ])?;
+                    fields.extend(details(json!({
+                        "curvature_prefilter":"binomial_3x3x3_at_raw_interface_root",
+                        "interface_volume_control":"bounded_level_set_offset",
+                        "raw_interface_volume_error":v.raw_relative_error,
+                        "max_abs_raw_interface_volume_error":v.max_abs_raw_relative_error,
+                        "interface_volume_offset_m":v.phi_offset_m,
+                        "interface_volume_adjustment_m3":v.volume_change_m3,
+                        "net_interface_volume_adjustment_m3":v.net_volume_change_m3
+                    })));
+                }
                 Ok(LabDiagnostics {
                     time_s: d.time_s,
                     completed_steps: d.completed_base_steps,
@@ -776,7 +893,7 @@ impl GpuLab {
                     max_density_kg_m3: c.rest_density_kg_m3,
                     max_relative_density_error: 0.0,
                     warnings: flip_warnings(&d, c),
-                    details: flip_details(c, &d),
+                    details: fields,
                 })
             }
             LabConfig::Liquid(_) => {
@@ -857,6 +974,37 @@ impl GpuLab {
             }
         }
     }
+    pub fn append_surface(&mut self, packet: &mut Vec<u8>) -> Result<()> {
+        let LabConfig::LiquidFlip(config) = &self.config else {
+            return Ok(());
+        };
+        if config.surface_tension_n_m <= 0.0 {
+            return Ok(());
+        }
+        let dims = config.grid_size();
+        let cells = config.cells() as usize;
+        packet.reserve(16 + cells);
+        packet.extend_from_slice(b"LSV1");
+        for n in dims {
+            packet.extend_from_slice(&n.to_le_bytes());
+        }
+        let start = packet.len();
+        packet.resize(start + cells, 0);
+        let mut error = [0; 2048];
+        status(
+            unsafe {
+                lab_flip_surface(
+                    self.handle.as_ptr(),
+                    packet[start..].as_mut_ptr(),
+                    cells,
+                    error.as_mut_ptr(),
+                    error.len(),
+                )
+            },
+            &error,
+        )
+    }
+
     pub fn sample(&mut self, budget: u32) -> Result<Vec<[f32; 8]>> {
         ensure!(
             (1..=sim_lab_core::config::MAX_PREVIEW_RECORDS).contains(&budget),
@@ -1056,10 +1204,22 @@ mod tests {
         assert_eq!(std::mem::size_of::<AeroDiagnostics>(), 96);
         assert_eq!(std::mem::size_of::<LiquidDiagnostics>(), 256);
         assert_eq!(std::mem::size_of::<FlipDiagnostics>(), 448);
-        assert_eq!(std::mem::offset_of!(FlipDiagnostics, pls_negative_escaped), 368);
-        assert_eq!(std::mem::offset_of!(FlipDiagnostics, pls_correction_volume_change_m3), 416);
-        assert_eq!(std::mem::offset_of!(FlipDiagnostics, pls_correction_surface_energy_change_j), 432);
-        assert_eq!(std::mem::offset_of!(FlipDiagnostics, curvature_estimator_disagreement_cells), 440);
+        assert_eq!(
+            std::mem::offset_of!(FlipDiagnostics, pls_negative_escaped),
+            368
+        );
+        assert_eq!(
+            std::mem::offset_of!(FlipDiagnostics, pls_correction_volume_change_m3),
+            416
+        );
+        assert_eq!(
+            std::mem::offset_of!(FlipDiagnostics, pls_correction_surface_energy_change_j),
+            432
+        );
+        assert_eq!(
+            std::mem::offset_of!(FlipDiagnostics, curvature_estimator_disagreement_cells),
+            440
+        );
         assert_eq!(std::mem::offset_of!(FlipDiagnostics, time_s), 80);
         assert_eq!(std::mem::offset_of!(FlipDiagnostics, max_pressure_pa), 280);
         assert_eq!(std::mem::offset_of!(FlipDiagnostics, capillary_dt_s), 288);
@@ -1192,12 +1352,19 @@ mod tests {
         );
         assert_eq!(fields["pressure_tolerance"], c.pressure_tolerance);
         assert_eq!(fields["effective_pressure_tolerance"], 1e-7);
+        assert_eq!(
+            fields["pressure_surface"],
+            "level_set_with_occupied_surface_cells"
+        );
         assert_eq!(fields["curvature_method"], "root_projected_hessian");
         assert_eq!(fields["curvature_projected_hessian_cells"], 10);
         assert_eq!(fields["curvature_fallback_cells"], 0);
         assert_eq!(fields["curvature_estimator_disagreement_cells"], 0);
         assert_eq!(fields["curvature_estimator_disagreement_cosine"], 0.5);
-        assert_eq!(fields["curvature_estimator_disagreement_is_rejection"], false);
+        assert_eq!(
+            fields["curvature_estimator_disagreement_is_rejection"],
+            false
+        );
         assert_eq!(
             fields["curvature_stencil"],
             "cartesian_19_sample_matched_centered_derivatives"
@@ -1214,7 +1381,10 @@ mod tests {
             fields["surface_root_edge_inventory"],
             "transverse_grid_edge_crossings_in_three_cell_ball"
         );
-        assert_eq!(fields["surface_root_isolation"], "piecewise_trilinear_cubic");
+        assert_eq!(
+            fields["surface_root_isolation"],
+            "piecewise_trilinear_cubic"
+        );
         assert_eq!(fields["surface_root_max_distance_cells"], 3);
         assert_eq!(fields["surface_root_is_exact_closest_point"], false);
         assert_eq!(
@@ -1233,12 +1403,21 @@ mod tests {
         assert_eq!(fields["interface_distance_sweeps"], 24);
         assert_eq!(fields["interface_distance_residual_limit_cells"], 0.001);
         assert_eq!(fields["interface_distance_preserves_zero_cuts"], true);
-        assert_eq!(fields["interface_reconstruction"], "particle_corrected_advected_level_set");
-        assert_eq!(fields["interface_particle_correction"], "two_sign_escaped_particle_level_set");
+        assert_eq!(
+            fields["interface_reconstruction"],
+            "particle_corrected_advected_level_set"
+        );
+        assert_eq!(
+            fields["interface_particle_correction"],
+            "two_sign_escaped_particle_level_set"
+        );
         assert_eq!(fields["interface_correction_changes_zero_set"], true);
         assert_eq!(fields["interface_rebuilt_from_markers"], false);
         assert_eq!(fields["pls_diagnostics_epoch"], "last_accepted_substep");
-        assert_eq!(fields["pls_correction_deltas_exclude_transport_and_maintenance"], true);
+        assert_eq!(
+            fields["pls_correction_deltas_exclude_transport_and_maintenance"],
+            true
+        );
         assert_eq!(fields["pls_corrected_grid_nodes"], 0);
         c.pressure_tolerance = 1e-8;
         assert_eq!(
@@ -1255,8 +1434,7 @@ mod tests {
                 .contains_key("interface_particle_correction")
         );
         assert!(
-            !flip_details(&c, &FlipDiagnostics::default())
-                .contains_key("pls_corrected_grid_nodes")
+            !flip_details(&c, &FlipDiagnostics::default()).contains_key("pls_corrected_grid_nodes")
         );
     }
     #[test]

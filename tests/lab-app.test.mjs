@@ -139,7 +139,7 @@ test('new-scene canvas reveal waits for completed rendering and ignores obsolete
   let streamOptions;
   summary.diagnostics.warnings = [];
   Object.assign(context, { streamedSession: null, materialTouched: false,
-    renderer: { setScene() {}, pushFrame: () => true }, configure() {}, addDerivedRanges() {}, updateLegend() {},
+    renderer: { setPlaying() {}, setScene() {}, pushFrame: () => true }, configure() {}, addDerivedRanges() {}, updateLegend() {},
     fieldRate: { accept() {}, rate: () => 1 }, createFrameStream: options => { streamOptions = options; return { dispose() {} }; } });
   context.updateSummary(summary);
   assert.equal(node('field-canvas').style.visibility, 'hidden');
@@ -291,7 +291,7 @@ test('incompressible drop scenes show real capillarity metadata, default to milk
         pls_reseeded_positive_tracers: 2, pls_negative_undercovered_cells: 0,
         pls_correction_volume_change_m3: -1e-9, pls_correction_area_change_m2: -2e-6, pls_correction_surface_energy_change_j: -1e-7,
         interface_volume_m3: .000201, initial_interface_volume_m3: .0002, relative_interface_volume_error: .005, relative_volume_error: .004 } });
-    Object.assign(context, { streamedSession: null, materialTouched: false, renderer: { setScene() {} }, configure() {}, createFrameStream: () => ({ dispose() {} }) });
+    Object.assign(context, { streamedSession: null, materialTouched: false, renderer: { setPlaying() {}, setScene() {} }, configure() {}, createFrameStream: () => ({ dispose() {} }) });
     context.updateSummary(summary);
     assert.equal(node('liquid-material').value, 'milk');
     assert.match(node('model-description').textContent, /Experimental physical surface tension is enabled/);

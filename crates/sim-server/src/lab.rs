@@ -14,7 +14,7 @@ use std::{
 use axum::{
     Json, Router,
     extract::{
-        DefaultBodyLimit, Path, State,
+        DefaultBodyLimit, Path, Query, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
     http::StatusCode,
@@ -41,12 +41,21 @@ const SOCKET_TIMEOUT: Duration = Duration::from_secs(10);
 const ACK_TIMEOUT: Duration = Duration::from_secs(30);
 
 trait Backend {
+    fn impulse(&mut self, _impulse: sim_lab::LiquidImpulse) -> anyhow::Result<()> {
+        anyhow::bail!("liquid interaction unavailable")
+    }
     fn advance(&mut self, steps: u32) -> anyhow::Result<LabDiagnostics>;
     fn diagnostics(&mut self) -> anyhow::Result<LabDiagnostics>;
     fn sample(&mut self, budget: u32) -> anyhow::Result<Vec<[f32; 8]>>;
+    fn append_surface(&mut self, _packet: &mut Vec<u8>) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 impl Backend for GpuLab {
+    fn impulse(&mut self, impulse: sim_lab::LiquidImpulse) -> anyhow::Result<()> {
+        GpuLab::impulse(self, impulse)
+    }
     fn advance(&mut self, steps: u32) -> anyhow::Result<LabDiagnostics> {
         GpuLab::advance(self, steps)
     }
@@ -55,6 +64,9 @@ impl Backend for GpuLab {
     }
     fn sample(&mut self, budget: u32) -> anyhow::Result<Vec<[f32; 8]>> {
         GpuLab::sample(self, budget)
+    }
+    fn append_surface(&mut self, packet: &mut Vec<u8>) -> anyhow::Result<()> {
+        GpuLab::append_surface(self, packet)
     }
 }
 
@@ -106,6 +118,7 @@ pub struct LabSummary {
     pub time_s: f64,
     pub completed_steps: u64,
     pub preview_budget: u32,
+    pub liquid_impulses: u64,
     pub sample_count: usize,
     pub frame_sequence: u64,
     pub sampling_generation: u32,
@@ -244,6 +257,7 @@ enum CommandKind {
     Play,
     Pause,
     Step(u32),
+    Impulse(sim_lab::LiquidImpulse),
     Preview(u32),
     Wake,
 }
@@ -389,6 +403,7 @@ impl LabRegistry {
             preview_budget: budget,
             sample_count: 0,
             frame_sequence: 0,
+            liquid_impulses: 0,
             sampling_generation: 0,
             last_error: None,
             bounds_m: config.bounds_m(),
@@ -511,7 +526,7 @@ fn publish_frame(
         .frame_sequence
         .checked_add(1)
         .ok_or_else(|| anyhow::anyhow!("lab frame sequence exhausted"))?;
-    let packet = encode_frame(
+    let mut packet = encode_frame(
         &FrameMetadata {
             config: &summary.config,
             sequence,
@@ -523,6 +538,7 @@ fn publish_frame(
         },
         &records,
     )?;
+    backend.append_surface(&mut packet)?;
     summary.frame_sequence = sequence;
     summary.sample_count = records.len();
     summary.performance.frames_published = sequence;
@@ -618,7 +634,8 @@ fn run_actor(
     summary.state = LabState::Paused;
     publish_frame(backend.as_mut(), summary, frames)?;
     status.send_replace(summary.clone());
-    let mut last_preview = Instant::now();
+    let frame_interval = handle.policy.frame_interval;
+    let mut next_preview = Instant::now() + frame_interval;
     let mut last_viewer = Instant::now();
     loop {
         if handle.stop.load(Ordering::Acquire) {
@@ -684,6 +701,19 @@ fn run_actor(
                         }
                     })
                 }
+                CommandKind::Impulse(impulse) => {
+                    if !summary.diagnostics.warnings.is_empty() {
+                        command.respond(Err(LabError::conflict(
+                            "resolve scientific warnings before perturbing the liquid",
+                        )));
+                        continue;
+                    }
+                    backend.impulse(impulse).and_then(|()| {
+                        summary.liquid_impulses += 1;
+                        advance(backend.as_mut(), summary, 1)?;
+                        publish_frame(backend.as_mut(), summary, frames)
+                    })
+                }
                 CommandKind::Preview(budget) => {
                     if budget != summary.preview_budget {
                         summary.sampling_generation = summary
@@ -719,7 +749,8 @@ fn run_actor(
         }
         let previous = summary.performance.seconds_per_step;
         let steps = if previous > 0.0 {
-            (0.02 / previous)
+            let remaining = next_preview.saturating_duration_since(Instant::now());
+            (remaining.as_secs_f64().min(0.02) / previous)
                 .floor()
                 .clamp(1.0, f64::from(MAX_STEP_COUNT)) as u32
         } else {
@@ -729,11 +760,13 @@ fn run_actor(
         if handle.stop.load(Ordering::Acquire) {
             return Ok(());
         }
-        if last_preview.elapsed() >= handle.policy.frame_interval
-            || summary.state != LabState::Running
-        {
+        if Instant::now() >= next_preview || summary.state != LabState::Running {
             publish_frame(backend.as_mut(), summary, frames)?;
-            last_preview = Instant::now();
+            next_preview += frame_interval;
+            let now = Instant::now();
+            if next_preview <= now {
+                next_preview = now + frame_interval;
+            }
         }
         status.send_replace(summary.clone());
     }
@@ -747,6 +780,7 @@ pub fn router() -> Router<Arc<crate::app::AppState>> {
         .route("/api/lab/sessions/{id}/play", post(play_session))
         .route("/api/lab/sessions/{id}/pause", post(pause_session))
         .route("/api/lab/sessions/{id}/step", post(step_session))
+        .route("/api/lab/sessions/{id}/impulse", post(impulse_session))
         .route("/api/lab/sessions/{id}/preview", post(preview_session))
         .route("/api/lab/sessions/{id}/stop", post(stop_session))
         .route("/ws/lab/{id}", get(ws_session))
@@ -819,6 +853,17 @@ async fn step_session(
             .await?,
     ))
 }
+async fn impulse_session(
+    State(state): State<Arc<crate::app::AppState>>,
+    Path(id): Path<Uuid>,
+    Json(impulse): Json<sim_lab::LiquidImpulse>,
+) -> Result<Json<LabSummary>, LabError> {
+    let handle = state.lab.handle(id)?;
+    impulse
+        .validate(&handle.summary().config)
+        .map_err(|e| LabError::invalid(e.to_string()))?;
+    Ok(Json(handle.command(CommandKind::Impulse(impulse)).await?))
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PreviewRequest {
@@ -867,9 +912,16 @@ impl Drop for Viewer {
     }
 }
 
+#[derive(Deserialize, Default)]
+struct LabStreamOptions {
+    #[serde(default)]
+    surface: bool,
+}
+
 async fn ws_session(
     State(state): State<Arc<crate::app::AppState>>,
     Path(id): Path<Uuid>,
+    Query(options): Query<LabStreamOptions>,
     upgrade: WebSocketUpgrade,
 ) -> Result<Response, LabError> {
     let handle = state.lab.handle(id)?;
@@ -880,7 +932,7 @@ async fn ws_session(
     Ok(upgrade
         .max_message_size(256)
         .max_frame_size(256)
-        .on_upgrade(move |socket| stream_frames(socket, handle, viewer)))
+        .on_upgrade(move |socket| stream_frames(socket, handle, viewer, options.surface)))
 }
 
 async fn send(socket: &mut WebSocket, message: Message) -> Result<(), ()> {
@@ -904,7 +956,7 @@ async fn receive(
     }
 }
 
-async fn stream_frames(mut socket: WebSocket, handle: Arc<Handle>, _viewer: Viewer) {
+async fn stream_frames(mut socket: WebSocket, handle: Arc<Handle>, _viewer: Viewer, surface: bool) {
     let mut frames = handle.frames.clone();
     let mut last_sequence = None;
     let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
@@ -915,6 +967,17 @@ async fn stream_frames(mut socket: WebSocket, handle: Arc<Handle>, _viewer: View
             let sequence =
                 u64::from_le_bytes(frame[16..24].try_into().expect("encoded frame header"));
             if last_sequence != Some(sequence) {
+                let frame = if surface {
+                    frame
+                } else {
+                    let count =
+                        u32::from_le_bytes(frame[12..16].try_into().expect("encoded record count"))
+                            as usize;
+                    frame.slice(
+                        ..sim_lab_core::frame::HEADER_BYTES
+                            + count * sim_lab_core::frame::RECORD_BYTES,
+                    )
+                };
                 if send(&mut socket, Message::Binary(frame)).await.is_err() {
                     break;
                 }

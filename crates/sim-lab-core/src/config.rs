@@ -1,4 +1,4 @@
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_AERO_CELLS: u64 = 4_194_304;
@@ -581,7 +581,12 @@ impl FlipConfig {
         let mut fine = true;
         loop {
             let cells = size.into_iter().product::<u64>();
-            bytes += cells * if fine { 52 } else { 68 };
+            // Four FP32 coefficients, a component label and FP64 work vectors.
+            // The finest level adds a 16-bit stencil and borrows two vectors.
+            bytes += cells * if fine { 38 } else { 52 };
+            if cells >= 8192 {
+                bytes += 4 * (cells.div_ceil(128) + 1);
+            }
             if cells <= 64 {
                 return bytes;
             }
@@ -616,8 +621,18 @@ impl FlipConfig {
     pub fn capillary_memory_bytes(&self) -> u64 {
         if self.surface_tension_n_m > 0.0 {
             let positive_capacity = (108 * self.cells()).clamp(4096, 4_000_000);
-            // Includes the 27-slot deterministic positive-tracer owner table.
-            self.cells() * 220
+            let dims = self.grid_size().map(u64::from);
+            let vertices = dims.map(|n| n + 1).into_iter().product::<u64>();
+            let air_extension = if self.scenario == 1 {
+                // One distance and one index per staggered face, plus layer counts.
+                24 * vertices + 4 * (dims.into_iter().sum::<u64>() + 1)
+            } else {
+                0
+            };
+            // Includes the tracer owner table, interior mask, vertex colors and both FP32 pressure estimates.
+            self.cells() * 229
+                + vertices * 8
+                + air_extension
                 + u64::from(self.max_particles) * 9
                 + positive_capacity * 49
                 + 8 * 1024 * 1024
@@ -701,6 +716,7 @@ impl LabConfig {
                     "gravity",
                     "viscosity",
                     "material_particles",
+                    "liquid_impulse",
                     "weak_compressibility",
                 ];
                 if c.surface_tension_n_m > 0.0 {
@@ -714,6 +730,7 @@ impl LabConfig {
                     "viscosity",
                     "incompressible_projection",
                     "material_markers",
+                    "liquid_impulse",
                     "closed_container",
                     "volume_diagnostics",
                     "affine_particle_grid_transfer",

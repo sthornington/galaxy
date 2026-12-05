@@ -5,9 +5,9 @@ the camera, interpolation, and rendering locally. Display FPS and simulation
 steps/second are different measurements: a smooth camera does not require a
 120 Hz million-particle physics solver.
 
-The same port-8080 UI now contains Galaxy, Aerodynamics, Liquids and Singularity tabs.
+The same port-8080 UI now contains Galaxy, Aerodynamics and Liquids tabs.
 Galaxy uses `/`; the numerical modules use `/lab/?module=aero` and
-`/lab/?module=liquid`; the computed paper-inner-core animation uses `/singularity/`.
+`/lab/?module=liquid`.
 All APIs and WebSockets share that server and origin.
 Do not configure a second published lab port for the unified deployment.
 Unset legacy `SIM_GALAXY_URL`, `SIM_GALAXY_PORT` and `SIM_SESSION_COOKIE_NAME`

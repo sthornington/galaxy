@@ -63,6 +63,12 @@ typedef struct LabFlipDiagnostics {
     uint64_t curvature_estimator_disagreement_cells;
 } LabFlipDiagnostics;
 
+// Supplemental diagnostics for accepted isolated-drop substeps, independent of ABI4.
+typedef struct {
+    double raw_relative_error, max_abs_raw_relative_error, phi_offset_m;
+    double volume_change_m3, net_volume_change_m3;
+} LabDropVolumeDiagnostics;
+
 enum LabFlipStatusFlag {
     LAB_FLIP_INVALID_STATE=1,
     LAB_FLIP_OUTSIDE_GRID=2,
@@ -81,11 +87,15 @@ enum LabFlipStatusFlag {
 // rejected provisional substeps never advance time or mutate accepted markers.
 // All functions return0 on success, otherwise a bounded NUL-terminated error.
 int lab_flip_create(const LabFlipConfig*, void** handle, char* error, size_t error_capacity);
+int lab_flip_impulse(void* handle, const double center_m[3], const double direction[3], char* error, size_t capacity);
 int lab_flip_advance(void*, uint32_t base_steps, LabFlipDiagnostics*, char*, size_t);
 int lab_flip_diagnostics(void*, LabFlipDiagnostics*, char*, size_t);
 // Stable canonical fluid samples, eight floats: x,y,z,vx,vy,vz,rho0,gauge_p.
+int lab_flip_drop_volume(void* handle, LabDropVolumeDiagnostics* out, char* error, size_t capacity);
 int lab_flip_sample(void*, uint32_t capacity_records, float* out_records,
     uint32_t* written, char*, size_t);
+// Cell-centered display distance, encoded as 128 + round(16 * phi/h), clipped to [1,255].
+int lab_flip_surface(void*, unsigned char* out, size_t cells, char*, size_t);
 void lab_flip_destroy(void*);
 // Exact snapped baffle boxes, six doubles per box: minXYZ,maxXYZ.
 int lab_flip_geometry(const LabFlipConfig*, uint32_t capacity_boxes,

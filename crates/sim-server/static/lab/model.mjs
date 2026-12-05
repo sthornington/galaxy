@@ -90,6 +90,8 @@ export function sceneFromSummary(summary) {
     particleCount: summary.module === 'liquid' && Number.isSafeInteger(summary.diagnostics?.fluid_particles) && summary.diagnostics.fluid_particles > 0
       ? summary.diagnostics.fluid_particles : undefined,
     cellSize: config.dx_m,
+    capillarySurface: config.module === 'liquid_flip' && config.surface_tension_n_m > 0,
+    capillaryImpact: config.module === 'liquid_flip' && config.scenario === 1 && config.surface_tension_n_m > 0,
   };
   if (summary.module === 'aero' && [config.density_kg_m3, config.dx_m, config.dt_s].every(value => Number.isFinite(value) && value > 0)) {
     scene.densityConversion = [config.density_kg_m3, 3 * (config.dt_s / config.dx_m) ** 2];
@@ -128,15 +130,15 @@ export function diagnosticsView(summary) {
   if (!solver.projection && d.mach_applicable !== false && finite(d.max_mach) && d.max_mach > machLimit) warnings.push(`Mach number exceeds ${machLimit}: this run left the solver's weak-compressibility target.`);
   if ((d.timestep_cap_hits ?? 0) > 0) warnings.push(`${d.timestep_cap_hits} timestep-cap hits. Reduce the physical base step or use a better-resolved stable configuration.`);
   if ((d.wall_violations ?? 0) > 0) warnings.push(`${d.wall_violations} wall violations reported. This state has not passed boundary acceptance.`);
-  if ((d.status_flags ?? 0) !== 0) warnings.push(`Solver diagnostic flags: ${d.status_flags}. Inspect the reported numerical limits.`);
+  if ((d.status_flags ?? 0) !== 0 && !(solver.projection && d.status_flags === 4096 && warnings.length)) warnings.push(`Solver diagnostic flags: ${d.status_flags}. Inspect the reported numerical limits.`);
   const densityLimit = summary.module === 'liquid' ? 0.02 : 0.1;
   if (!solver.densityPrescribed && (d.max_relative_density_error ?? 0) > densityLimit) warnings.push(`Density deviation exceeds ${densityLimit * 100}%; this run left the small-compressibility target.`);
   if (solver.projection) {
     const tolerance = d.pressure_tolerance ?? c.pressure_tolerance;
     if (finite(d.pressure_relative_residual) && finite(tolerance) && d.pressure_relative_residual > tolerance) warnings.push('Pressure projection did not meet its configured residual tolerance.');
-    const volumeLimit = d.volume_warning_fraction ?? c.volume_warning_fraction;
+    const volumeLimit = d.volume_warning_fraction ?? c.volume_warning_fraction ?? .03;
     if (finite(d.relative_volume_error) && finite(volumeLimit) && Math.abs(d.relative_volume_error) > volumeLimit) warnings.push('Marker-CIC volume proxy exceeds the configured drift limit.');
-    if (c.surface_tension_n_m > 0 && finite(d.relative_interface_volume_error) && Math.abs(d.relative_interface_volume_error) > .03) warnings.push('Persistent capillary-interface volume drift exceeds 3%; this is separate from the marker-CIC proxy.');
+    if (c.surface_tension_n_m > 0 && finite(d.relative_interface_volume_error) && Math.abs(d.relative_interface_volume_error) > volumeLimit) warnings.push(`Persistent capillary-interface volume drift exceeds ${100 * volumeLimit}%, separate from the marker-CIC proxy.`);
     if (finite(d.max_dimensionless_divergence) && d.max_dimensionless_divergence > 1e-4) warnings.push('Last pressure projection exceeds the dimensionless divergence limit (0.0001).');
     if (['pressure_relative_residual', 'max_divergence_s_inv', 'rms_divergence_s_inv', 'max_dimensionless_divergence'].some(key => finite(d[key]) && d[key] < 0)) warnings.push('Invalid negative projection residual or divergence diagnostic.');
   }

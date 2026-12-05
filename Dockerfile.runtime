@@ -1,6 +1,6 @@
 # Build on the same CUDA toolchain as the Spark development image. The final
 # image contains only the server, browser assets, and its CUDA runtime libraries.
-FROM nvcr.io/nvidia/pytorch:26.06-py3 AS builder
+FROM nvcr.io/nvidia/pytorch:26.11-py3 AS builder
 USER root
 ARG RUST_VERSION=1.97.0
 ARG WASM_PACK_VERSION=0.15.0

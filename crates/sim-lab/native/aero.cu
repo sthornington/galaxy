@@ -19,9 +19,17 @@ constexpr size_t kMaxSamples = 1024u * 1024u;
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kMagic = 3.0 / 16.0;
 
-__device__ __constant__ int kCx[19] = {0, 1,-1, 0, 0, 0, 0, 1,-1, 1,-1, 1,-1, 1,-1, 0, 0, 0, 0};
-__device__ __constant__ int kCy[19] = {0, 0, 0, 1,-1, 0, 0, 1,-1,-1, 1, 0, 0, 0, 0, 1,-1, 1,-1};
-__device__ __constant__ int kCz[19] = {0, 0, 0, 0, 0, 1,-1, 0, 0, 0, 0, 1,-1,-1, 1, 1,-1,-1, 1};
+struct Direction { int x, y, z; };
+
+// The unrolled D3Q19 stencil can fold its integer directions at compile time.
+__device__ __forceinline__ Direction direction(int q) {
+  constexpr Direction directions[19] = {
+    {0,0,0}, {1,0,0}, {-1,0,0}, {0,1,0}, {0,-1,0}, {0,0,1}, {0,0,-1},
+    {1,1,0}, {-1,-1,0}, {1,-1,0}, {-1,1,0}, {1,0,1}, {-1,0,-1},
+    {1,0,-1}, {-1,0,1}, {0,1,1}, {0,-1,-1}, {0,1,-1}, {0,-1,1}
+  };
+  return directions[q];
+}
 
 __device__ __forceinline__ float weight(const int q) {
   return q == 0 ? 1.0f / 3.0f : q <= 6 ? 1.0f / 18.0f : 1.0f / 36.0f;
@@ -193,8 +201,9 @@ __global__ void initialize(const DeviceConfig c, float* f, float4* macro, unsign
   const float ua = ux * c.ax + uy * c.ay + uz * c.az;
   #pragma unroll
   for (int q = 0; q < 19; ++q) {
-    const float cu = kCx[q] * ux + kCy[q] * uy + kCz[q] * uz;
-    const float ca = kCx[q] * c.ax + kCy[q] * c.ay + kCz[q] * c.az;
+    const Direction d = direction(q);
+    const float cu = d.x * ux + d.y * uy + d.z * uz;
+    const float ca = d.x * c.ax + d.y * c.ay + d.z * c.az;
     const float equilibrium = weight(q) * (drho + rho * (3.0f * cu + 4.5f * cu * cu - 1.5f * uu));
     const float source = weight(q) * rho * (3.0f * ca + 9.0f * cu * ca - 3.0f * ua);
     // Stored populations are post-collision: their momentum is rho*u+F/2.
@@ -217,13 +226,14 @@ __global__ void stream_collide(const DeviceConfig c, const float* __restrict__ p
   float f[19], drho = 0.0f, jx = 0.0f, jy = 0.0f, jz = 0.0f;
   #pragma unroll
   for (int q = 0; q < 19; ++q) {
-    const unsigned neighbor = (wrap(z - kCz[q], c.nz) * c.ny + wrap(y - kCy[q], c.ny)) * c.nx + wrap(x - kCx[q], c.nx);
+    const Direction d = direction(q);
+    const unsigned neighbor = (wrap(z - d.z, c.nz) * c.ny + wrap(y - d.y, c.ny)) * c.nx + wrap(x - d.x, c.nx);
     // Pull-streaming from a solid link reflects the opposite outgoing
     // population at this fluid node: no in-place population races.
     f[q] = solid[neighbor] == 0 ? previous[size_t(q) * c.count + neighbor]
                               : previous[size_t(opposite(q)) * c.count + i];
     drho += f[q];
-    jx += kCx[q] * f[q]; jy += kCy[q] * f[q]; jz += kCz[q] * f[q];
+    jx += d.x * f[q]; jy += d.y * f[q]; jz += d.z * f[q];
   }
   const float rho = 1.0f + drho;
   const float ux = jx / rho + 0.5f * c.ax;
@@ -235,8 +245,9 @@ __global__ void stream_collide(const DeviceConfig c, const float* __restrict__ p
   float moving_sum = 0.0f;
   #pragma unroll
   for (int q = 1; q < 19; q += 2) {
-    const float cu = kCx[q] * ux + kCy[q] * uy + kCz[q] * uz;
-    const float ca = kCx[q] * c.ax + kCy[q] * c.ay + kCz[q] * c.az;
+    const Direction d = direction(q);
+    const float cu = d.x * ux + d.y * uy + d.z * uz;
+    const float ca = d.x * c.ax + d.y * c.ay + d.z * c.az;
     const float eq_even = weight(q) * (drho + rho * (4.5f * cu * cu - 1.5f * uu));
     const float eq_odd = weight(q) * rho * 3.0f * cu;
     const float force_even = weight(q) * rho * (9.0f * cu * ca - 3.0f * ua);

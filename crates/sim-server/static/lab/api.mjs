@@ -17,7 +17,7 @@ export function createApi(fetchImpl = fetch) {
     summary: (id, signal) => request(sessionPath(id), { signal }),
     create: (body, signal) => request('/api/lab/sessions', { body, signal }),
     control: (id, action, body = {}, signal) => {
-      if (!['play', 'pause', 'step', 'stop', 'preview'].includes(action)) throw new Error('Unsupported studio action');
+      if (!['play', 'pause', 'step', 'stop', 'preview', 'impulse'].includes(action)) throw new Error('Unsupported studio action');
       return request(sessionPath(id) + '/' + action, { body, signal });
     },
     authenticate: token => request('/api/auth', { body: { token } }),

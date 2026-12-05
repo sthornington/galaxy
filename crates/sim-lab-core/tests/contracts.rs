@@ -1,5 +1,5 @@
 use sim_lab_core::{
-    catalog, encode_frame, AeroConfig, FlipConfig, FrameMetadata, LabConfig, LiquidConfig,
+    AeroConfig, FlipConfig, FrameMetadata, LabConfig, LiquidConfig, catalog, encode_frame,
 };
 
 #[test]
@@ -62,10 +62,12 @@ fn experimental_liquid_catalog_discloses_bounded_capillary_checks_and_maze_simpl
         assert_eq!(preset.validation_status, "experimental");
         if preset.solver_backend == "cuda_mac_apic" {
             assert!(preset.limitations[0].contains("Experimental incompressible"));
-            assert!(preset
-                .limitations
-                .iter()
-                .any(|s| s.contains("Density is prescribed")));
+            assert!(
+                preset
+                    .limitations
+                    .iter()
+                    .any(|s| s.contains("Density is prescribed"))
+            );
         } else if preset.id == "gravity-maze" {
             assert!(preset.title.contains("Covered"));
             assert!(preset.description.contains("surface tension is neglected"));
@@ -115,9 +117,9 @@ fn flip_config_has_independent_limits_and_matches_sph_geometry_only() {
     assert_eq!(base.volume_warning_fraction, 0.03);
     assert_eq!(
         base.memory_estimate_bytes(),
-        base.cells() * 256 + 2_000_000 * 192 + 12 * 56 * 83 * 30 + 7_136_160 + 32 * 1024 * 1024
+        base.cells() * 256 + 2_000_000 * 192 + 12 * 56 * 83 * 30 + 5_259_104 + 32 * 1024 * 1024
     );
-    assert_eq!(base.pressure_hierarchy_memory_bytes(), 7_136_160);
+    assert_eq!(base.pressure_hierarchy_memory_bytes(), 5_259_104);
     assert!(base.memory_estimate_bytes() < 4 * 1024 * 1024 * 1024);
     let invalid = [
         FlipConfig {
@@ -225,7 +227,14 @@ fn incompressible_capillary_presets_expose_real_material_parameters_and_bounds()
     };
     assert_eq!(reference.domain_size_m, [0.06, 0.06, 0.03]);
     assert_eq!(reference.droplet_center_m, [0.03, 0.042, 0.015]);
-    assert!((reference.droplet_center_m[1] - reference.droplet_radius_m - reference.fluid_max_m[1] - 0.021).abs() < 1e-12);
+    assert!(
+        (reference.droplet_center_m[1]
+            - reference.droplet_radius_m
+            - reference.fluid_max_m[1]
+            - 0.021)
+            .abs()
+            < 1e-12
+    );
     for id in ["drop-impact-flip", "capillary-drop-flip"] {
         let preset = all.iter().find(|p| p.id == id).unwrap();
         let LabConfig::LiquidFlip(c) = preset.config else {
@@ -242,26 +251,52 @@ fn incompressible_capillary_presets_expose_real_material_parameters_and_bounds()
         assert_eq!(c.flip_ratio, 0.0);
         assert_eq!(c.markers_per_axis, 3);
         assert_eq!(c.wall_mask, 63);
-        assert_eq!(preset.resolutions.len(), 1);
+        if id == "drop-impact-flip" {
+            assert_eq!(preset.resolutions.len(), 2);
+            let fast = &preset.resolutions[1];
+            assert_eq!(fast.id, "fast");
+            assert_eq!(
+                serde_json::to_value(&fast.config).unwrap(),
+                serde_json::to_value(LabConfig::LiquidFlip(FlipConfig {
+                    spacing_m: 0.001,
+                    ..c
+                }))
+                .unwrap()
+            );
+        } else {
+            assert_eq!(preset.resolutions.len(), 1);
+        }
         assert!(preset.capabilities.contains(&"experimental_capillarity"));
         assert!(preset.capabilities.contains(&"surface_energy_diagnostics"));
-        assert!(!preset
-            .limitations
-            .iter()
-            .any(|text| text.contains("surface tension, open boundaries, liquid impact")));
+        assert!(
+            !preset
+                .limitations
+                .iter()
+                .any(|text| text.contains("surface tension, open boundaries, liquid impact"))
+        );
         let maximum_positive_capacity = (108 * c.cells()).clamp(4096, 4_000_000);
-        assert!(c.capillary_memory_bytes() >= c.cells() * (65 + 121)
-            + u64::from(c.max_particles) * 9
-            + maximum_positive_capacity * 49
-            + 4096);
-        assert!(preset.capabilities.contains(&"particle_level_set_correction"));
+        assert!(
+            c.capillary_memory_bytes()
+                >= c.cells() * (65 + 121)
+                    + u64::from(c.max_particles) * 9
+                    + maximum_positive_capacity * 49
+                    + 4096
+        );
+        assert!(
+            preset
+                .capabilities
+                .contains(&"particle_level_set_correction")
+        );
         if id == "drop-impact-flip" {
             assert_eq!(c.scenario, 1);
             assert_eq!(c.domain_size_m, [0.06, 0.096, 0.06]);
             assert_eq!(c.fluid_min_m, reference.fluid_min_m);
             assert_eq!(c.fluid_max_m, [0.06, 0.015, 0.06]);
             assert_eq!(c.droplet_center_m, [0.03, 0.081, 0.03]);
-            assert!((c.droplet_center_m[1] - c.droplet_radius_m - c.fluid_max_m[1] - 0.060).abs() < 1e-12);
+            assert!(
+                (c.droplet_center_m[1] - c.droplet_radius_m - c.fluid_max_m[1] - 0.060).abs()
+                    < 1e-12
+            );
             assert_eq!(c.spacing_m, 0.00075);
             assert_eq!(c.max_particles, 4_000_000);
             assert_eq!(c.droplet_radius_m, reference.droplet_radius_m);
@@ -306,9 +341,11 @@ fn incompressible_capillary_presets_expose_real_material_parameters_and_bounds()
         };
         inertial.validate().unwrap();
         assert_eq!(inertial.capillary_memory_bytes(), 0);
-        assert!(!LabConfig::LiquidFlip(inertial)
-            .capabilities()
-            .contains(&"experimental_capillarity"));
+        assert!(
+            !LabConfig::LiquidFlip(inertial)
+                .capabilities()
+                .contains(&"experimental_capillarity")
+        );
     }
 }
 
@@ -346,19 +383,22 @@ fn flip_admission_covers_affine_markers_and_padded_mac_buffers() {
         // contact counts, two Affine states; nine pressure arrays and masks;
         // five float/four byte MAC arrays; bounded reduction buffers.
         let direct_arrays = 164 * markers + 90 * cells + 72 * faces + cache;
-        // Optional MGv3 hierarchy: diagonal/inverse, three edge weights,
-        // temporary/component per site, plus rhs/x at coarse levels.
+        // Include the packed fine stencil, FP32 coefficients, FP64 work
+        // vectors, component labels and large-level tile indices.
         let mut hierarchy = 0;
         let mut level_dims = dims.map(u64::from);
-        let mut coefficient = 52;
+        let mut coefficient = 38;
         loop {
             let level_cells = level_dims.into_iter().product::<u64>();
             hierarchy += coefficient * level_cells;
+            if level_cells >= 8192 {
+                hierarchy += 4 * (level_cells.div_ceil(128) + 1);
+            }
             if level_cells <= 64 {
                 break;
             }
             level_dims = level_dims.map(|n| n.div_ceil(2));
-            coefficient = 68;
+            coefficient = 52;
         }
         assert_eq!(c.pressure_hierarchy_memory_bytes(), hierarchy);
         assert!(hierarchy <= 256 * 1024 * 1024);

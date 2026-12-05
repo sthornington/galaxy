@@ -4,7 +4,7 @@
 // uses the same time-centred projected RT0 velocity as particle advection.
 // The donor min/max limiter prevents interpolation overshoots; it is not a
 // volume correction or a constraint on the physical interface geometry.
-__device__ V levelset_velocity(V position,Params p,Fields f,bool& okay){
+__device__ V levelset_velocity(V position,Params p,Fields f,bool& okay,bool* missing_support=nullptr){
     if(!isfinite(position.x)||!isfinite(position.y)||!isfinite(position.z)||position.x<0||position.y<0||position.z<0||
        position.x>=p.domain.x||position.y>=p.domain.y||position.z>=p.domain.z){okay=false;return {};}
     V q=position*(1/p.h);int x=int(floorf(q.x)),y=int(floorf(q.y)),z=int(floorf(q.z));
@@ -12,7 +12,9 @@ __device__ V levelset_velocity(V position,Params p,Fields f,bool& okay){
     V result{};
     for(int d=0;d<3;d++){
         unsigned lo=face(x,y,z,p)+d*p.nf,hi=face(x+(d==0),y+(d==1),z+(d==2),p)+d*p.nf;
-        if(!f.valid[lo]||!f.valid[hi]||!f.advection_valid[lo]||!f.advection_valid[hi])okay=false;
+        if(!f.valid[lo]||!f.valid[hi]||!f.advection_valid[lo]||!f.advection_valid[hi]){
+            okay=false;if(missing_support)*missing_support=true;
+        }
         float a=.5f*(f.velocity[lo]+f.advection_start[lo]),b=.5f*(f.velocity[hi]+f.advection_start[hi]);
         float t=component(q,d)-(d==0?x:d==1?y:z);result=result+axis_vector(d,a+t*(b-a));
     }
@@ -144,4 +146,12 @@ __global__ void levelset_distance_check(Params p,Fields f,const float* original,
     float update=levelset_distance_update(i,x,y,z,p,original,distance,band);
     if(!isfinite(value)||value>=1e20f||(distance[i]<0)!=(original[i]<0)||fabsf(value-update)>1e-3f*p.h)
         atomicOr(f.flags,LAB_FLIP_CAPILLARY_UNRESOLVED);
+}
+
+// Shift phi uniformly around the interface. Fade the shift into the distant
+// field so repeated repairs cannot introduce zero crossings in remote air.
+__global__ void shift_interface_band(Params p,const float* original,float* phi,float shift){
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=p.nc)return;
+    float value=original[i],weight=fminf(1.f,fmaxf(0.f,4.f-fabsf(value)/p.h));
+    phi[i]=value+weight*shift;
 }

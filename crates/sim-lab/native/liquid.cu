@@ -79,6 +79,7 @@ __host__ __device__ V wall_acoustic_acceleration(V normal,V velocity,float gradi
 }
 __host__ __device__ bool finite_value(float x) {return x==x&&fabsf(x)<=FLT_MAX;}
 struct Particle { V x,v; float rho,p,mass; };
+#include "liquid_impulse.cuh"
 struct Rate { V a; float rho,curvature; V shift;
 #ifdef LAB_LIQUID_DEBUG_FORCES
     V pressure_a,wall_a,viscous_a,capillary_a;
@@ -911,6 +912,7 @@ struct Solver {
     Buffer<float> transport_speed_blocks,transport_max_speed;
     Buffer<float> curvature;
     Buffer<unsigned> keys0,keys1,ids0,ids1,begin,end,counts,flags;
+    int cell_key_bits = 1;
     Buffer<unsigned> fluid_ids,selected_fluid_count,neighbor_ids,neighbor_rows,neighbor_counts;
     unsigned neighbor_capacity=0;
     Buffer<unsigned char> scratch; size_t scratch_size=0;
@@ -938,6 +940,8 @@ struct Solver {
         auto walls=boxes(c);p.nboxes=unsigned(walls.size());for(unsigned k=0;k<p.nboxes;k++) p.boxes[k]=walls[k];
         p.gx=int(std::ceil((p.domain.x+2*p.pad)/p.cell));p.gy=int(std::ceil((p.domain.y+2*p.pad)/p.cell));p.gz=int(std::ceil((p.domain.z+2*p.pad)/p.cell));
         uint64_t cells=uint64_t(p.gx)*p.gy*p.gz; require(cells<=MAX_CELLS,"neighbor grid exceeds two million cells");p.ncells=unsigned(cells);
+        // All cell IDs (including the invalid-particle sentinel 0) fit these bits.
+        for (unsigned high = (p.ncells - 1) >> 1; high; high >>= 1) ++cell_key_bits;
         std::vector<Particle> particles; particles.reserve(std::min(c.max_particles,100000u));
         V lo=vec(c.fluid_min_m),hi=vec(c.fluid_max_m),drop=vec(c.droplet_center_m);
         int nx=int(std::ceil(c.domain_size_m[0]/c.spacing_m)),ny=int(std::ceil(c.domain_size_m[1]/c.spacing_m)),nz=int(std::ceil(c.domain_size_m[2]/c.spacing_m));
@@ -985,7 +989,7 @@ struct Solver {
         keys0.alloc(p.n);keys1.alloc(p.n);ids0.alloc(p.n);ids1.alloc(p.n);begin.alloc(p.ncells);end.alloc(p.ncells);
         counts.alloc(p.nf);flags.alloc(1);sample_buffer.alloc(size_t(p.nf)*8);
         host_stats.resize((p.nf+BLOCK-1)/BLOCK);stats.alloc(host_stats.size());
-        check(cub::DeviceRadixSort::SortPairs(nullptr,scratch_size,keys0.p,keys1.p,ids0.p,ids1.p,p.n,0,32,stream),"query liquid radix scratch");
+        check(cub::DeviceRadixSort::SortPairs(nullptr,scratch_size,keys0.p,keys1.p,ids0.p,ids1.p,p.n,0,cell_key_bits,stream),"query liquid radix scratch");
 #if !defined(LAB_LIQUID_TEST_MAIN) || !defined(LAB_LIQUID_REFERENCE_NEIGHBORS)
         if(p.sigma==0) {
         fluid_ids.alloc(p.nf);selected_fluid_count.alloc(1);
@@ -1046,7 +1050,7 @@ struct Solver {
     Stats evaluate(Particle* a,Rate* rate,bool publish) {
         check(cudaMemsetAsync(flags.p,0,sizeof(unsigned),stream),"clear liquid flags");
         hashes<<<(p.n+BLOCK-1)/BLOCK,BLOCK,0,stream>>>(a,keys0.p,ids0.p,flags.p,p);
-        check(cub::DeviceRadixSort::SortPairs(scratch.p,scratch_size,keys0.p,keys1.p,ids0.p,ids1.p,p.n,0,32,stream),"sort liquid grid");
+        check(cub::DeviceRadixSort::SortPairs(scratch.p,scratch_size,keys0.p,keys1.p,ids0.p,ids1.p,p.n,0,cell_key_bits,stream),"sort liquid grid");
         check(cudaMemsetAsync(begin.p,0,p.ncells*sizeof(unsigned),stream),"clear cell starts");
         check(cudaMemsetAsync(end.p,0,p.ncells*sizeof(unsigned),stream),"clear cell ends");
         ranges<<<(p.n+BLOCK-1)/BLOCK,BLOCK,0,stream>>>(keys1.p,begin.p,end.p,p.n);
@@ -1298,6 +1302,15 @@ extern "C" int lab_liquid_create(const LabLiquidConfig* c,void** handle,char* er
     if(handle) *handle=nullptr;
     return guarded(error,cap,[&] {require(c&&handle,"null liquid config/output handle");auto s=std::make_unique<Solver>(*c);*handle=s.release();});
 }
+extern "C" int lab_liquid_impulse(void* handle,const double* center,const double* direction,char* error,size_t cap) {
+    return guarded(error,cap,[&] {
+        auto& s=solver(handle);require(!s.poisoned,"liquid solver unavailable");
+        auto impulse=make_liquid_impulse(s.config,center,direction,std::min(.24,.025*s.config.sound_speed_m_s));
+        apply_liquid_impulse<<<(s.p.nf+BLOCK-1)/BLOCK,BLOCK,0,s.stream>>>(s.current.p,s.p.nf,impulse);
+        check(cudaGetLastError(),"launch liquid impulse");
+        s.evaluate(s.current.p,s.r0.p,true);
+    });
+}
 extern "C" int lab_liquid_advance(void* handle,uint32_t steps,LabLiquidDiagnostics* out,char* error,size_t cap) {
     int status=guarded(error,cap,[&] {require(out,"null liquid diagnostics output");solver(handle).advance(steps);});
     if(handle&&out) *out=static_cast<Solver*>(handle)->diag;
@@ -1530,7 +1543,7 @@ int main(int argc,char** argv) {
             auto verify=[&](Particle* particles,unsigned capacity,bool expect_overflow) {
                 check(cudaMemsetAsync(s.flags.p,0,sizeof(unsigned),s.stream),"clear cache fixture flags");
                 hashes<<<(s.p.n+BLOCK-1)/BLOCK,BLOCK,0,s.stream>>>(particles,s.keys0.p,s.ids0.p,s.flags.p,s.p);
-                check(cub::DeviceRadixSort::SortPairs(s.scratch.p,s.scratch_size,s.keys0.p,s.keys1.p,s.ids0.p,s.ids1.p,s.p.n,0,32,s.stream),"sort cache fixture");
+                check(cub::DeviceRadixSort::SortPairs(s.scratch.p,s.scratch_size,s.keys0.p,s.keys1.p,s.ids0.p,s.ids1.p,s.p.n,0,s.cell_key_bits,s.stream),"sort cache fixture");
                 check(cudaMemsetAsync(s.begin.p,0,s.p.ncells*sizeof(unsigned),s.stream),"clear cache fixture starts");
                 check(cudaMemsetAsync(s.end.p,0,s.p.ncells*sizeof(unsigned),s.stream),"clear cache fixture ends");
                 ranges<<<(s.p.n+BLOCK-1)/BLOCK,BLOCK,0,s.stream>>>(s.keys1.p,s.begin.p,s.end.p,s.p.n);

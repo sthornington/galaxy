@@ -26,9 +26,15 @@ export function observeBrowser({ config, belowY, bounds }) {
         record(info.id, 'message', { bytes: event.data.byteLength, sequence: info.lastSequence });
         try {
           const header = new DataView(event.data), count = header.getUint32(12, true);
-          if (header.getUint32(0, true) !== 0x314d4c4e || header.getUint32(8, true) !== 2 || event.data.byteLength !== 128 + count * 32) throw new Error('Unexpected liquid packet');
+          const end = 128 + count * 32;
+          if (header.getUint32(0, true) !== 0x314d4c4e || header.getUint32(8, true) !== 2 || event.data.byteLength < end) throw new Error('Unexpected liquid packet');
+          if (event.data.byteLength > end) {
+            const dims = config.domain_size_m.map(value => Math.ceil(value / config.spacing_m - 0.5 - 1e-9));
+            if (event.data.byteLength !== end + 16 + dims[0] * dims[1] * dims[2] || header.getUint32(end, true) !== 0x3156534c
+              || dims.some((n, i) => header.getUint32(end + 4 + 4*i, true) !== n)) throw new Error('Unexpected liquid surface grid');
+          }
           const generation = header.getUint32(120, true);
-          const records = new Float32Array(event.data, 128);
+          const records = new Float32Array(event.data, 128, count * 8);
           if (!initial) {
             initial = records.slice(); initialGeneration = generation; dropMask = new Uint8Array(count);
             for (let i = 0; i < count; i++) dropMask[i] = config.droplet_radius_m > 0 && Math.hypot(...[0, 1, 2].map(axis => initial[i * 8 + axis] - config.droplet_center_m[axis])) <= config.droplet_radius_m + config.spacing_m * 1e-3;

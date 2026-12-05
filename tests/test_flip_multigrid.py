@@ -12,6 +12,7 @@ import unittest
 
 
 OMEGA = 2.0 / 3.0
+SMOOTHER_WEIGHTS = tuple(1 / (1.25 + sign * 0.75 / math.sqrt(2)) for sign in (1, -1))
 
 
 def dot(x, y):
@@ -48,10 +49,10 @@ def exact_solve(a, rhs):
     return x
 
 
-def smooth(a, rhs, x, sweeps):
-    for _ in range(sweeps):
+def smooth(a, rhs, x, weights):
+    for weight in weights:
         residual = [b-ax for b, ax in zip(rhs, matvec(a, x))]
-        x = [old+OMEGA*r/a[i][i] for i, (old, r) in enumerate(zip(x, residual))]
+        x = [old+weight*r/a[i][i] for i, (old, r) in enumerate(zip(x, residual))]
     return x
 
 
@@ -154,14 +155,14 @@ class Cycle:
                 return exact_solve(self.a, rhs)
             if coarse_method != "jacobi64":
                 raise AssertionError("coarse method must be fixed and linear")
-            return smooth(self.a, rhs, [0.0]*len(rhs), 64)
-        x = smooth(self.a, rhs, [0.0]*len(rhs), 2)
+            return smooth(self.a, rhs, [0.0]*len(rhs), [OMEGA] * 64)
+        x = smooth(self.a, rhs, [0.0]*len(rhs), SMOOTHER_WEIGHTS)
         if self.child is not None:
             residual = [b-ax for b, ax in zip(rhs, matvec(self.a, x))]
             restricted = restrict(self.mapping, residual, len(self.child.a))
             correction = prolong(self.mapping, self.child.apply(restricted, coarse_method))
-            x = [old+delta for old, delta in zip(x, correction)]
-        return smooth(self.a, rhs, x, 2)
+            x = [old+1.7*delta for old, delta in zip(x, correction)]
+        return smooth(self.a, rhs, x, reversed(SMOOTHER_WEIGHTS))
 
 
 def fixtures():

@@ -73,31 +73,33 @@ uniform float u_radius;
 in vec2 v_uv;
 out vec4 outputColor;
 vec3 point(vec2 uv,float depth){return vec3((uv*2.-1.)*depth/vec2(u_projection[0][0],u_projection[1][1]),-depth);}
-float filteredDepth(vec2 uv,float reference){
+vec4 filteredSurface(vec2 uv,float reference){
   // Upsampling nearest depths made the reconstructed normals jump on the
   // target's pixel grid. Interpolate valid, nearby layers only: ordinary
   // linear filtering mixes zero background into false foreground depths.
   vec2 pixel=uv/u_texel-.5,part=fract(pixel);ivec2 base=ivec2(floor(pixel));
-  ivec2 maximum=textureSize(u_depth,0)-1;float total=0.,weightSum=0.;
+  ivec2 maximum=textureSize(u_depth,0)-1;vec4 total=vec4(0.);float weightSum=0.;
   for(int y=0;y<2;y++)for(int x=0;x<2;x++){
-    float value=texelFetch(u_depth,clamp(base+ivec2(x,y),ivec2(0),maximum),0).r;
+    vec4 sampleValue=texelFetch(u_depth,clamp(base+ivec2(x,y),ivec2(0),maximum),0);
+    float value=sampleValue.r;
     if(value<=0.)continue;
     float weight=(x==0?1.-part.x:part.x)*(y==0?1.-part.y:part.y);
     // Smoothly suppress separate layers without extending the old 2r cutoff.
     float layer=abs(value-reference)/max(u_radius*2.,1e-8);
     weight*=1.-smoothstep(.75,1.,layer);
-    total+=value*weight;weightSum+=weight;
+    total+=sampleValue*weight;weightSum+=weight;
   }
-  return weightSum>0.?total/weightSum:0.;
+  return weightSum>0.?total/weightSum:vec4(0.);
 }
 void main(){
   vec4 sampleValue=texture(u_depth,v_uv);float depth=sampleValue.r;if(depth<=0.)discard;
-  depth=filteredDepth(v_uv,depth);
+  // Interpolate field color on the same visible layer as the surface depth.
+  sampleValue=filteredSurface(v_uv,depth);depth=sampleValue.r;
   vec2 stepSize=u_texel*clamp(u_radius*u_projection[1][1]/(depth*u_texel.y)*.3,1.,8.);
-  float dl=filteredDepth(v_uv-vec2(stepSize.x,0.),depth);
-  float dr=filteredDepth(v_uv+vec2(stepSize.x,0.),depth);
-  float dd=filteredDepth(v_uv-vec2(0.,stepSize.y),depth);
-  float du=filteredDepth(v_uv+vec2(0.,stepSize.y),depth);
+  float dl=filteredSurface(v_uv-vec2(stepSize.x,0.),depth).r;
+  float dr=filteredSurface(v_uv+vec2(stepSize.x,0.),depth).r;
+  float dd=filteredSurface(v_uv-vec2(0.,stepSize.y),depth).r;
+  float du=filteredSurface(v_uv+vec2(0.,stepSize.y),depth).r;
   vec3 p=point(v_uv,depth);
   // At a silhouette use the remaining one-sided tangent. Replacing a missing
   // neighbor with the center depth invents a front-facing, specular rim.

@@ -737,7 +737,6 @@ async fn session_task(
     let particle_limited_steps = (target_particle_updates_per_tick / particle_count.max(1)).max(1);
     let mesh_limited_steps = (target_mesh_cells_per_tick / mesh_cells).max(1);
     let max_steps_per_tick = particle_limited_steps.min(mesh_limited_steps).clamp(1, 64) as u32;
-    let target_tick_wall = Duration::from_millis(125);
     let mut steps_per_tick = 1_u32;
     let mut per_step_wall_ema_s: Option<f64> = None;
 
@@ -785,6 +784,8 @@ async fn session_task(
     }
 
     let frame_interval = Duration::from_secs_f64(1.0 / f64::from(config.preview.target_fps.max(1)));
+    // Return to the preview loop at least once per requested frame when a step fits.
+    let target_tick_wall = frame_interval.min(Duration::from_millis(125));
     let mut frame_ticker = tokio::time::interval(frame_interval);
     frame_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 

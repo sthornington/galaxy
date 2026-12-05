@@ -18,6 +18,7 @@ struct PlsTrial {
     double volume_change=0,area_change=0;
     double before_volume[2]{},after_volume[2]{},before_area[2]{},after_area[2]{};
     unsigned passes=0;
+    float volume_offset_m=0;
 };
 __device__ double pls_phi_at(V position,Params p,const float* phi){
     double q[3]={double(position.x)/p.h-.5,double(position.y)/p.h-.5,double(position.z)/p.h-.5};
@@ -25,10 +26,14 @@ __device__ double pls_phi_at(V position,Params p,const float* phi){
        q[0]>p.nx+1||q[1]>p.ny+1||q[2]>p.nz+1)return NAN;
     int base[3]={int(floor(q[0])),int(floor(q[1])),int(floor(q[2]))};
     double t[3]={q[0]-base[0],q[1]-base[1],q[2]-base[2]},value=0;
+    // Reflection is separable. Compute the six addresses once per tracer.
+    const int xs[2]={capillary_reflect(base[0],p.nx),capillary_reflect(base[0]+1,p.nx)};
+    const int ys[2]={capillary_reflect(base[1],p.ny),capillary_reflect(base[1]+1,p.ny)};
+    const int zs[2]={capillary_reflect(base[2],p.nz),capillary_reflect(base[2]+1,p.nz)};
     for(int dz=0;dz<=1;dz++)for(int dy=0;dy<=1;dy++)for(int dx=0;dx<=1;dx++){
         double weight=(dx?t[0]:1-t[0])*(dy?t[1]:1-t[1])*(dz?t[2]:1-t[2]);
         if(weight==0)continue;
-        value+=weight*phi[cell(capillary_reflect(base[0]+dx,p.nx),capillary_reflect(base[1]+dy,p.ny),capillary_reflect(base[2]+dz,p.nz),p)];
+        value+=weight*phi[cell(xs[dx],ys[dy],zs[dz],p)];
     }
     return value;
 }
@@ -64,9 +69,29 @@ __device__ bool pls_correct_particle(V position,float radius,int sign,Params p,P
     }
     return true;
 }
-__global__ void pls_negative_correct(Params p,Fields f,PlsFields s,const Particle* particles,const float* radii,const float* phi){
+// A trilinear value is a convex combination. When every possible corner in
+// this material cell is below -h, no negative tracer escapes and its radius
+// saturates at h/2. Rebuild this classification for each immutable phi epoch.
+__global__ void classify_pls_interior(Params p,const float* phi,unsigned char* interior){
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=p.nc)return;
+    interior[i]=0;if(!(phi[i]<-p.h))return;
+    int x,y,z;cell_coords(i,p,x,y,z);
+    for(int dz=-1;dz<=1;dz++)for(int dy=-1;dy<=1;dy++)for(int dx=-1;dx<=1;dx++){
+        float v=phi[cell(capillary_reflect(x+dx,p.nx),capillary_reflect(y+dy,p.ny),capillary_reflect(z+dz,p.nz),p)];
+        if(!(v<-p.h)||!isfinite(v))return;
+    }
+    interior[i]=1;
+}
+__device__ bool pls_inside_bulk(V position,Params p,const unsigned char* interior){
+    if(!interior)return false;
+    int x=__float2int_rd(position.x/p.h),y=__float2int_rd(position.y/p.h),z=__float2int_rd(position.z/p.h);
+    return cell_inside(x,y,z,p)&&interior[cell(x,y,z,p)];
+}
+__global__ void pls_negative_correct(Params p,Fields f,PlsFields s,const Particle* particles,const float* radii,const float* phi,const unsigned char* interior=nullptr){
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=p.np)return;
-    double value=pls_phi_at(particles[i].x,p,phi);float radius=radii[i];
+    float radius=radii[i];
+    if(pls_inside_bulk(particles[i].x,p,interior)&&pls_valid_radius(radius,p))return;
+    double value=pls_phi_at(particles[i].x,p,phi);
     if(!isfinite(value)||!pls_valid_radius(radius,p)){atomicOr(f.flags,LAB_FLIP_CAPILLARY_UNRESOLVED);return;}
     if(value<=radius)return; // negative tracer escapes only into phi>r
     if(!s.negative_escaped[i]){s.negative_escaped[i]=1;atomicAdd(s.counters+PLS_NEGATIVE_ESCAPED,1ull);}
@@ -90,19 +115,26 @@ __global__ void pls_merge(Params p,Fields f,PlsFields s,float* phi){
     }
     phi[i]=result;
 }
-__global__ void pls_negative_radius(Params p,Fields f,const Particle* particles,const float* phi,float* radii){
-    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=p.np)return;double value=pls_phi_at(particles[i].x,p,phi);
+__global__ void pls_negative_radius(Params p,Fields f,const Particle* particles,const float* phi,float* radii,const unsigned char* interior=nullptr){
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=p.np)return;
+    if(pls_inside_bulk(particles[i].x,p,interior)){radii[i]=.5f*p.h;return;}
+    double value=pls_phi_at(particles[i].x,p,phi);
     if(!isfinite(value)){atomicOr(f.flags,LAB_FLIP_CAPILLARY_UNRESOLVED);return;}radii[i]=pls_radius(-value,p);
 }
-__global__ void pls_advect_positive(Params p,Fields f,PlsFields s,const float* phi,const float4* input,float4* output,unsigned count,float dt){
+// Internal trial signal. The host retries from the accepted tracers with an
+// extended velocity band before publishing any scientific flags or counters.
+constexpr unsigned PLS_NEEDS_VELOCITY=1u<<29;
+__global__ void pls_advect_positive(Params p,Fields f,PlsFields s,const float* phi,const float4* input,float4* output,unsigned count,float dt,bool retry_missing=false){
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=count)return;float4 a=input[i];V position{a.x,a.y,a.z};
     output[i]=a;double value=pls_phi_at(position,p,phi);
     if(!isfinite(value)||!pls_valid_radius(a.w,p)){atomicOr(f.flags,LAB_FLIP_CAPILLARY_UNRESOLVED);return;}
     // Only nonescaped tracers far on their OWN side can be retired. Their
     // characteristic information no longer describes the nearby interface.
     if(value>3*double(p.h)){output[i].w=0;atomicAdd(s.counters+PLS_POSITIVE_RETIRED,1ull);return;}
-    bool okay=true;V first=levelset_velocity(position,p,f,okay);
-    V middle=position+first*(.5f*dt),adv=levelset_velocity(middle,p,f,okay);
+    bool okay=true,missing=false;V first=levelset_velocity(position,p,f,okay,&missing);
+    if(!okay&&missing&&retry_missing){atomicOr(f.flags,PLS_NEEDS_VELOCITY);return;}
+    V middle=position+first*(.5f*dt),adv=levelset_velocity(middle,p,f,okay,&missing);
+    if(!okay&&missing&&retry_missing){atomicOr(f.flags,PLS_NEEDS_VELOCITY);return;}
     unsigned collisions=0,bits=0;V dummy=adv;
     V moved=collide(position,position+adv*dt,dummy,p,collisions,bits);
     if(!okay||bits||!finite_v(moved)){atomicOr(f.flags,LAB_FLIP_CAPILLARY_UNRESOLVED|bits);return;}

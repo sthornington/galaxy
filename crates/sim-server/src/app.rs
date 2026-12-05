@@ -13,6 +13,7 @@ use axum::{
     routing::{get, post},
 };
 use futures_util::StreamExt;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sim_core::preview::{PREVIEW_PACKET_PREFIX_BYTES, PREVIEW_PACKET_VERSION};
 use sim_core::{MergerPreset, SimulationConfig, built_in_presets, decode_preview_packet};
@@ -60,7 +61,7 @@ impl PreviewDeltaEncoder {
             .and_then(|previous| encode_preview_delta(previous, frame));
 
         self.previous = Some(frame.clone());
-        if let Some(encoded) = encoded.filter(|encoded| encoded.len() < frame.len()) {
+        if let Some(encoded) = encoded {
             self.frames_since_keyframe += 1;
             bytes::Bytes::from(encoded)
         } else {
@@ -96,20 +97,52 @@ fn signed_bits_required(max_magnitude: u32) -> u8 {
     }
 }
 
-fn append_signed_bits(
-    out: &mut Vec<u8>,
-    bit_buffer: &mut u64,
-    buffered_bits: &mut u8,
-    value: i32,
-    bits: u8,
+// A multiple of eight records ends on a byte boundary for every field width.
+const DELTA_CHUNK_RECORDS: usize = 8192;
+type PreviewRecord = [u8; PREVIEW_PARTICLE_BYTES];
+
+fn preview_word(record: &PreviewRecord, field: usize) -> u16 {
+    u16::from_le_bytes([record[2 * field], record[2 * field + 1]])
+}
+
+fn delta_maxima(previous: &[PreviewRecord], current: &[PreviewRecord]) -> Option<[u16; 7]> {
+    let mut maxima = [0; 7];
+    for (a, b) in previous.iter().zip(current) {
+        // Component and reserved bytes have no delta encoding.
+        if a[14..] != b[14..] {
+            return None;
+        }
+        for (field, value) in maxima.iter_mut().enumerate() {
+            *value = (*value).max(preview_word(a, field).abs_diff(preview_word(b, field)));
+        }
+    }
+    Some(maxima)
+}
+
+fn pack_delta_chunk(
+    previous: &[PreviewRecord],
+    current: &[PreviewRecord],
+    widths: &[u8; 7],
+    out: &mut [u8],
 ) {
-    let mask = (1_u64 << bits) - 1;
-    *bit_buffer |= ((i64::from(value) as u64) & mask) << *buffered_bits;
-    *buffered_bits += bits;
-    while *buffered_bits >= 8 {
-        out.push(*bit_buffer as u8);
-        *bit_buffer >>= 8;
-        *buffered_bits -= 8;
+    let mut buffer = 0u32;
+    let mut used = 0u8;
+    let mut pos = 0;
+    for (a, b) in previous.iter().zip(current) {
+        for (field, &bits) in widths.iter().enumerate() {
+            let diff = i32::from(preview_word(b, field)) - i32::from(preview_word(a, field));
+            buffer |= ((diff as u32) & ((1 << bits) - 1)) << used;
+            used += bits;
+            while used >= 8 {
+                out[pos] = buffer as u8;
+                pos += 1;
+                buffer >>= 8;
+                used -= 8;
+            }
+        }
+    }
+    if used != 0 {
+        out[pos] = buffer as u8;
     }
 }
 
@@ -120,47 +153,39 @@ fn encode_preview_delta(previous: &[u8], current: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
 
-    let mut max_position_delta = 0_u32;
-    let mut max_velocity_delta = 0_u32;
-    let mut max_mass_delta = 0_u32;
-    for particle in 0..current_count {
-        let offset = PREVIEW_PACKET_PREFIX_BYTES + particle * PREVIEW_PARTICLE_BYTES;
-        // Component and reserved byte must match; the quantized mass word is
-        // delta-coded like the kinematic fields because gas particles stream
-        // their evolving SPH density through it.
-        if previous[offset + 14..offset + 16] != current[offset + 14..offset + 16] {
-            return None;
-        }
-        for field in 0..7 {
-            let field_offset = offset + field * 2;
-            let previous_value =
-                u16::from_le_bytes(previous[field_offset..field_offset + 2].try_into().ok()?);
-            let current_value =
-                u16::from_le_bytes(current[field_offset..field_offset + 2].try_into().ok()?);
-            let magnitude = (i32::from(current_value) - i32::from(previous_value)).unsigned_abs();
-            if field < 3 {
-                max_position_delta = max_position_delta.max(magnitude);
-            } else if field < 6 {
-                max_velocity_delta = max_velocity_delta.max(magnitude);
-            } else {
-                max_mass_delta = max_mass_delta.max(magnitude);
-            }
-        }
-    }
-    let position_bits = signed_bits_required(max_position_delta);
-    let velocity_bits = signed_bits_required(max_velocity_delta);
-    let mass_bits = signed_bits_required(max_mass_delta);
-    if position_bits > 17 || velocity_bits > 17 || mass_bits > 17 {
+    let (old, _) = previous[PREVIEW_PACKET_PREFIX_BYTES..].as_chunks::<PREVIEW_PARTICLE_BYTES>();
+    let (new, _) = current[PREVIEW_PACKET_PREFIX_BYTES..].as_chunks::<PREVIEW_PARTICLE_BYTES>();
+    let maxima = if current_count <= DELTA_CHUNK_RECORDS {
+        delta_maxima(old, new)?
+    } else {
+        old.par_chunks(DELTA_CHUNK_RECORDS)
+            .zip(new.par_chunks(DELTA_CHUNK_RECORDS))
+            .map(|(a, b)| delta_maxima(a, b))
+            .try_reduce(
+                || [0; 7],
+                |a, b| Some(std::array::from_fn(|i| a[i].max(b[i]))),
+            )?
+    };
+    let position_bits = signed_bits_required(u32::from(maxima[0].max(maxima[1]).max(maxima[2])));
+    let velocity_bits = signed_bits_required(u32::from(maxima[3].max(maxima[4]).max(maxima[5])));
+    let mass_bits = signed_bits_required(u32::from(maxima[6]));
+    let widths = [
+        position_bits,
+        position_bits,
+        position_bits,
+        velocity_bits,
+        velocity_bits,
+        velocity_bits,
+        mass_bits,
+    ];
+    let bits_per_record: usize = widths.iter().map(|&w| usize::from(w)).sum();
+    let payload_bytes = current_count.checked_mul(bits_per_record)?.div_ceil(8);
+    let header_bytes = PREVIEW_DELTA_HEADER_BYTES + PREVIEW_PACKET_PREFIX_BYTES;
+    let total_bytes = header_bytes.checked_add(payload_bytes)?;
+    if total_bytes >= current.len() {
         return None;
     }
-
-    let payload_bits = current_count.checked_mul(
-        3 * (usize::from(position_bits) + usize::from(velocity_bits)) + usize::from(mass_bits),
-    )?;
-    let payload_bytes = payload_bits.div_ceil(8);
-    let mut out = Vec::with_capacity(
-        PREVIEW_DELTA_HEADER_BYTES + PREVIEW_PACKET_PREFIX_BYTES + payload_bytes,
-    );
+    let mut out = Vec::with_capacity(total_bytes);
     out.extend_from_slice(b"GPDL");
     out.extend_from_slice(&PREVIEW_DELTA_VERSION.to_le_bytes());
     out.extend_from_slice(&(current_count as u32).to_le_bytes());
@@ -173,46 +198,24 @@ fn encode_preview_delta(previous: &[u8], current: &[u8]) -> Option<Vec<u8>> {
     out.extend_from_slice(&(payload_bytes as u32).to_le_bytes());
     out.extend_from_slice(&current[..PREVIEW_PACKET_PREFIX_BYTES]);
 
-    let mut bit_buffer = 0_u64;
-    let mut buffered_bits = 0_u8;
-    for particle in 0..current_count {
-        let offset = PREVIEW_PACKET_PREFIX_BYTES + particle * PREVIEW_PARTICLE_BYTES;
-        for field in 0..7 {
-            let field_offset = offset + field * 2;
-            let previous_value =
-                u16::from_le_bytes(previous[field_offset..field_offset + 2].try_into().ok()?);
-            let current_value =
-                u16::from_le_bytes(current[field_offset..field_offset + 2].try_into().ok()?);
-            append_signed_bits(
-                &mut out,
-                &mut bit_buffer,
-                &mut buffered_bits,
-                i32::from(current_value) - i32::from(previous_value),
-                if field < 3 {
-                    position_bits
-                } else if field < 6 {
-                    velocity_bits
-                } else {
-                    mass_bits
-                },
-            );
-        }
+    out.resize(total_bytes, 0);
+    let payload = &mut out[header_bytes..];
+    if current_count <= DELTA_CHUNK_RECORDS {
+        pack_delta_chunk(old, new, &widths, payload);
+    } else {
+        let chunk_bytes = DELTA_CHUNK_RECORDS * bits_per_record / 8;
+        payload
+            .par_chunks_mut(chunk_bytes)
+            .zip(old.par_chunks(DELTA_CHUNK_RECORDS))
+            .zip(new.par_chunks(DELTA_CHUNK_RECORDS))
+            .for_each(|((dst, a), b)| pack_delta_chunk(a, b, &widths, dst));
     }
-    if buffered_bits > 0 {
-        out.push(bit_buffer as u8);
-    }
-    debug_assert_eq!(
-        out.len(),
-        PREVIEW_DELTA_HEADER_BYTES + PREVIEW_PACKET_PREFIX_BYTES + payload_bytes
-    );
     Some(out)
 }
 
 #[derive(Clone)]
 pub struct AppState {
     pub(crate) lab: crate::lab::LabRegistry,
-    pub(crate) singularity: crate::singularity::ExplorerRegistry,
-    pub(crate) paper_core: crate::paper_core::PaperCoreRegistry,
     presets: Vec<MergerPreset>,
     sessions: SessionRegistry,
     static_dir: PathBuf,
@@ -229,8 +232,6 @@ impl AppState {
             .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("static"));
         Self {
             lab: crate::lab::LabRegistry::default(),
-            singularity: crate::singularity::ExplorerRegistry::default(),
-            paper_core: crate::paper_core::PaperCoreRegistry::new(static_dir.clone()),
             presets: built_in_presets(),
             sessions: SessionRegistry::default(),
             static_dir,
@@ -287,8 +288,6 @@ pub fn router(state: Arc<AppState>) -> Router {
     let static_dir = state.static_dir.clone();
     Router::new()
         .merge(crate::lab::router())
-        .merge(crate::singularity::router())
-        .merge(crate::paper_core::router())
         .route("/api/health", get(health))
         .route("/api/auth", post(authenticate))
         .route("/api/presets", get(list_presets))
@@ -325,8 +324,6 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
         "preview_packet_version": PREVIEW_PACKET_VERSION,
         "preview_delta_version": PREVIEW_DELTA_VERSION,
         "lab_packet_version": 1,
-        "singularity_packet_version": 1,
-        "singularity_backend_initialization": "on_frame_request",
         "backend": "cuda",
         "backend_initialization": "on_session_create",
         "authentication_required": state.access_token.is_some(),
@@ -1028,7 +1025,7 @@ mod preview_delta_tests {
 
         for particle in 0..count {
             let offset = PREVIEW_PACKET_PREFIX_BYTES + particle * PREVIEW_PARTICLE_BYTES;
-            let base = 10_000 + particle as i32 * 8;
+            let base = 10_000 + (particle as i32 % 5_000) * 8;
             let values = [
                 base + step * 3,
                 base + 1 - step * 2,
@@ -1109,6 +1106,19 @@ mod preview_delta_tests {
         assert_eq!(&encoded[..4], b"GPDL");
         assert!(encoded.len() < second.len());
         assert_eq!(decode_delta(&first, &encoded), second.as_ref());
+    }
+
+    #[test]
+    fn parallel_delta_preserves_partial_byte_tail_and_checks_late_components() {
+        let count = 2 * DELTA_CHUNK_RECORDS + 3;
+        let first = preview_frame(1.0, count, 0);
+        let second = preview_frame(2.0, count, 1);
+        let delta = encode_preview_delta(&first, &second).unwrap();
+        assert_eq!(decode_delta(&first, &delta), second.as_ref());
+
+        let mut different = second.to_vec();
+        different[PREVIEW_PACKET_PREFIX_BYTES + (count - 1) * PREVIEW_PARTICLE_BYTES + 14] ^= 1;
+        assert!(encode_preview_delta(&first, &different).is_none());
     }
 
     #[test]

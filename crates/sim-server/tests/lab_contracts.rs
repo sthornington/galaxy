@@ -121,7 +121,6 @@ async fn unified_catalog_navigation_and_assets_share_one_router() {
         ("/lab/", "field-canvas"),
         ("/lab/?module=aero", "field-canvas"),
         ("/lab/?module=liquid", "field-canvas"),
-        ("/singularity/", "singularity-canvas"),
     ] {
         let (status, body) = call(&app, "GET", path, None).await;
         assert_eq!(status, StatusCode::OK, "{path}");
@@ -131,7 +130,6 @@ async fn unified_catalog_navigation_and_assets_share_one_router() {
             ("galaxy", "/"),
             ("aero", "/lab/?module=aero"),
             ("liquid", "/lab/?module=liquid"),
-            ("singularity", "/singularity/"),
         ] {
             assert!(
                 html.contains(&format!("data-studio-module=\"{module}\"")),
@@ -140,10 +138,6 @@ async fn unified_catalog_navigation_and_assets_share_one_router() {
             assert!(html.contains(&format!("href=\"{href}\"")), "{path}");
         }
         assert!(html.contains("/studio-nav.css"), "{path}");
-        if path == "/singularity/" {
-            assert!(html.contains("/singularity/paper-app.mjs"));
-            assert!(html.contains("/singularity/paper.css"));
-        }
     }
     for (path, content_type) in [
         ("/style.css", "text/css"),
@@ -154,16 +148,6 @@ async fn unified_catalog_navigation_and_assets_share_one_router() {
         ("/lab/app.mjs", "javascript"),
         ("/lab/api.mjs", "javascript"),
         ("/lab/protocol.mjs", "javascript"),
-        ("/singularity/app.mjs", "javascript"),
-        ("/singularity/model.mjs", "javascript"),
-        ("/singularity/renderer.mjs", "javascript"),
-        ("/singularity/style.css", "text/css"),
-        ("/singularity/paper-app.mjs", "javascript"),
-        ("/singularity/paper-model.mjs", "javascript"),
-        ("/singularity/paper-renderer.mjs", "javascript"),
-        ("/singularity/paper.css", "text/css"),
-        ("/singularity/paper-profile.json", "application/json"),
-        ("/singularity/paper-profile.bin", "application/octet-stream"),
     ] {
         let response = app
             .clone()
@@ -211,12 +195,7 @@ async fn unified_origin_authentication_cookie_protects_both_modules() {
         "/",
         "/lab/?module=aero",
         "/lab/?module=liquid",
-        "/singularity/",
         "/studio-nav.css",
-        "/singularity/paper-app.mjs",
-        "/singularity/paper-model.mjs",
-        "/singularity/paper-renderer.mjs",
-        "/singularity/paper.css",
     ] {
         assert_eq!(
             call(&app, "GET", path, None).await.0,
@@ -227,8 +206,6 @@ async fn unified_origin_authentication_cookie_protects_both_modules() {
     let protected = [
         "/api/presets",
         "/api/lab/catalog",
-        "/api/singularity/info",
-        "/api/singularity/paper",
         "/api/sessions",
         "/api/lab/sessions",
     ];
@@ -239,12 +216,8 @@ async fn unified_origin_authentication_cookie_protects_both_modules() {
             "{path}"
         );
     }
-    let protected_frames = [
-        "/api/singularity/frame",
-        "/api/singularity/pathlines",
-        "/api/singularity/paper/frame",
-    ];
-    for path in protected_frames {
+    let protected_mutations = ["/api/session", "/api/lab/sessions"];
+    for path in protected_mutations {
         assert_eq!(
             call(&app, "POST", path, Some(json!({"s": 0}))).await.0,
             StatusCode::UNAUTHORIZED
@@ -296,9 +269,9 @@ async fn unified_origin_authentication_cookie_protects_both_modules() {
         assert_eq!(response.status(), StatusCode::OK, "{path}");
     }
     // Exercise authenticated POST admission without ever submitting valid CUDA work.
-    for path in protected_frames {
+    for path in protected_mutations {
         for (origin, expected) in [
-            ("http://spark.local:8080", StatusCode::BAD_REQUEST),
+            ("http://spark.local:8080", StatusCode::UNPROCESSABLE_ENTITY),
             ("http://spark.local:8082", StatusCode::FORBIDDEN),
         ] {
             let response = app
@@ -309,7 +282,7 @@ async fn unified_origin_authentication_cookie_protects_both_modules() {
                         .header(header::HOST, "spark.local:8080")
                         .header(header::ORIGIN, origin)
                         .header(header::CONTENT_TYPE, "application/json")
-                        .body(Body::from("{\"s\":-1}"))
+                        .body(Body::from(r#"{"preset_id":[]}"#))
                         .unwrap(),
                 )
                 .await
@@ -322,8 +295,6 @@ async fn unified_origin_authentication_cookie_protects_both_modules() {
         "/api/lab/sessions",
         "/ws/frames/00000000-0000-0000-0000-000000000000",
         "/ws/lab/00000000-0000-0000-0000-000000000000",
-        "/api/singularity/info",
-        "/api/singularity/paper",
     ] {
         assert_eq!(
             call(&app, "GET", path, None).await.0,
@@ -414,125 +385,6 @@ async fn invalid_laboratory_work_never_enters_either_session_registry() {
         .0
         .is_client_error()
     );
-    for path in ["/api/lab/sessions", "/api/sessions"] {
-        assert_eq!(call(&app, "GET", path, None).await.1, b"[]");
-    }
-}
-
-#[tokio::test]
-async fn singularity_metadata_and_invalid_requests_do_not_allocate_cuda_or_sessions() {
-    if !isolated_environment(
-        "singularity_metadata_and_invalid_requests_do_not_allocate_cuda_or_sessions",
-        None,
-    ) {
-        return;
-    }
-    let app = router(Arc::new(AppState::new()));
-    let (status, body) = call(&app, "GET", "/api/singularity/info", None).await;
-    assert_eq!(status, StatusCode::OK);
-    let info: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(info["mode"], "prescribed_scaling_illustration");
-    assert_eq!(info["pathlines"]["magic"], "SGP1");
-    assert!(
-        info["limitations"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|value| value.as_str().unwrap().contains("singular forcing"))
-    );
-    let (status, body) = call(&app, "GET", "/api/singularity/paper", None).await;
-    assert_eq!(status, StatusCode::OK);
-    let paper: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(paper["model"], "paper_inner_core");
-    assert_eq!(paper["mode"], "computed_leading_paper_inner_core_animation");
-    assert_eq!(paper["magic"], "PCF1");
-    assert_eq!(paper["frame_endpoint"], "/api/singularity/paper/frame");
-    assert_eq!(paper["full_corrected_ns"], false);
-    assert_eq!(paper["theorem_qualified"], false);
-    assert_eq!(paper["independent_pde_evolution"], false);
-    assert_eq!(paper["qualification"]["transport_export_pass"], true);
-    assert_eq!(paper["unforced_raw_ns_probe"]["forcing_subtracted"], false);
-    assert_eq!(paper["table"]["binary_sha256"].as_str().unwrap().len(), 64);
-    assert!(!paper["limitations"].as_array().unwrap().is_empty());
-    for body in [
-        json!({"s":-1}),
-        json!({"s":12.01}),
-        json!({"s":null}),
-        json!({"s":0,"lines":0}),
-        json!({"s":0,"lines":1024,"vertices_per_line":256}),
-        json!({"s":0,"vertices_per_line":257}),
-        json!({"s":0,"force":true}),
-    ] {
-        assert!(
-            call(&app, "POST", "/api/singularity/frame", Some(body))
-                .await
-                .0
-                .is_client_error()
-        );
-    }
-    for body in [
-        json!({"s":-1}),
-        json!({"s":13}),
-        json!({"s":0,"count":13}),
-        json!({"s":0,"count":1548}),
-        json!({"s":0,"vertices_per_line":65}),
-        json!({"s":0,"force":true}),
-    ] {
-        assert!(
-            call(&app, "POST", "/api/singularity/pathlines", Some(body))
-                .await
-                .0
-                .is_client_error()
-        );
-    }
-    for body in [
-        json!({"s":-1}),
-        json!({"s":80.01}),
-        json!({"s":null}),
-        json!({"s":0,"count":255}),
-        json!({"s":0,"count":257}),
-        json!({"s":0,"count":8200}),
-        json!({"s":0,"vertices_per_line":15}),
-        json!({"s":0,"vertices_per_line":49}),
-        json!({"s":0,"force":true}),
-    ] {
-        assert!(
-            call(&app, "POST", "/api/singularity/paper/frame", Some(body))
-                .await
-                .0
-                .is_client_error()
-        );
-    }
-    for path in [
-        "/api/singularity/frame",
-        "/api/singularity/pathlines",
-        "/api/singularity/paper/frame",
-    ] {
-        let response = app
-            .clone()
-            .oneshot(
-                Request::post(path)
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(" ".repeat(1025)))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        let response = app
-            .clone()
-            .oneshot(
-                Request::post(path)
-                    .header(header::HOST, "spark.local:8080")
-                    .header(header::ORIGIN, "https://untrusted.example")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from("{\"s\":0}"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    }
     for path in ["/api/lab/sessions", "/api/sessions"] {
         assert_eq!(call(&app, "GET", path, None).await.1, b"[]");
     }

@@ -84,3 +84,21 @@ test('lab hidden/disposed stream closes its socket and cannot resurrect through 
   h.documentImpl.hidden = false; h.listeners.get('visibilitychange')(); assert.equal(h.sockets.length, 2);
   h.stream.dispose(); assert.equal(h.listeners.size, 0); assert.equal(h.timers.size, 0);
 });
+
+test('LSV1 appends a bounded volume while preserving canonical particle records', () => {
+  const source = packet(), bytes = new Uint8Array(source.byteLength + 16 + 8);
+  bytes.set(new Uint8Array(source));
+  const tail = new DataView(bytes.buffer, source.byteLength);
+  tail.setUint32(0, 0x3156534c, true);
+  for (const i of [4, 8, 12]) tail.setUint32(i, 2, true);
+  bytes.set([64, 96, 128, 160, 192, 224, 240, 255], source.byteLength + 16);
+  const frame = decodeFrame(bytes.buffer);
+  assert.deepEqual(frame.records, decodeFrame(source).records);
+  assert.deepEqual(frame.surface.dims, [2, 2, 2]);
+  assert.equal(frame.surface.distance[2], 128);
+  assert.throws(() => decodeFrame(bytes.buffer.slice(0, -1)), /dimensions/);
+  tail.setUint32(4, 0xffffffff, true);
+  assert.throws(() => decodeFrame(bytes.buffer), /dimensions/);
+  tail.setUint32(0, 0, true);
+  assert.throws(() => decodeFrame(bytes.buffer), /extension/);
+});

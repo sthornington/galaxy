@@ -201,6 +201,7 @@ out vec4 fragColor;
 void main() {
   vec2 offset = gl_PointCoord * 2.0 - 1.0;
   float r2 = dot(offset, offset);
+  float edgeWidth = clamp(fwidth(r2), 0.3, 1.0);
   if (r2 > 1.0) {
     discard;
   }
@@ -212,7 +213,7 @@ void main() {
   }
   if (u_style > 0.5 && v_marker >= 0.0) {
     // Crisp dot: solid disc with a barely softened rim.
-    fragColor = vec4(v_color * smoothstep(1.0, 0.7, r2), 1.0);
+    fragColor = vec4(v_color * (1.0 - smoothstep(1.0 - edgeWidth, 1.0, r2)), 1.0);
     return;
   }
   // Bright core + soft gaussian skirt.

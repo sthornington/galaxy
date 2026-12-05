@@ -464,7 +464,21 @@ __device__ bool capillary_tangent_height(CapillaryPoint origin,V expected,Params
     // This is a full intrinsic cross stencil, not an incomplete Cartesian fit.
     curvature=-(up+um+vp+vm-4*center)/p.h;return isfinite(curvature);
 }
-__device__ bool capillary_projected_hessian(CapillaryPoint origin,V expected,Params p,CapillaryFields c,double& curvature,bool* disagreement=nullptr){
+// Filter the curvature stencil on the grid. Root location and crossing tests
+// still sample the unfiltered, particle-corrected interface.
+__global__ void filter_curvature_field(Params p,CapillaryFields c,float* output) {
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=p.nc)return;
+    int x,y,z;cell_coords(i,p,x,y,z);
+    float sum=0;
+    for(int dz=-1;dz<=1;dz++)for(int dy=-1;dy<=1;dy++)for(int dx=-1;dx<=1;dx++){
+        int weight=(dx==0?2:1)*(dy==0?2:1)*(dz==0?2:1);
+        sum+=weight*capillary_smooth_color(x+dx,y+dy,z+dz,p,c);
+    }
+    output[i]=sum/64;
+}
+__device__ bool capillary_projected_hessian(CapillaryPoint origin,V expected,Params p,CapillaryFields c,double& curvature,bool* disagreement=nullptr,float* filtered=nullptr){
+    CapillaryFields raw=c;
+    if(filtered)c.concentration=filtered;
     if(disagreement)*disagreement=false;
     double center=capillary_color_at(origin,p,c);if(!isfinite(center))return false;
     double gradient[3]{},hessian[3][3]{};
@@ -488,13 +502,13 @@ __device__ bool capillary_projected_hessian(CapillaryPoint origin,V expected,Par
     double norm2=gradient[0]*gradient[0]+gradient[1]*gradient[1]+gradient[2]*gradient[2];
     if(!isfinite(norm2)||norm2<=1e-16)return false;
     double norm=sqrt(norm2),scalar_scale=0;
-    CapillaryPoint root_gradient{};if(!capillary_color_gradient(origin,p,c,root_gradient,&scalar_scale))return false;
+    CapillaryPoint root_gradient{};if(!capillary_color_gradient(origin,p,raw,root_gradient,&scalar_scale))return false;
     double root_norm2=root_gradient.x*root_gradient.x+root_gradient.y*root_gradient.y+root_gradient.z*root_gradient.z;
     if(!isfinite(root_norm2)||root_norm2<=1e-16)return false;
     double root_norm=sqrt(root_norm2);
     // Use the SAME one-sided crossing contract as candidate selection. The
     // symmetric trace normal alone must not accept an asymmetric cusp touch.
-    if(!capillary_transverse_root(origin,CapillaryPoint{expected.x,expected.y,expected.z},p,c))return false;
+    if(!capillary_transverse_root(origin,CapillaryPoint{expected.x,expected.y,expected.z},p,raw))return false;
     // This comparison diagnoses estimator-scale disagreement. It is not a
     // mathematical admissibility condition for the matched PH discretization:
     // even a smooth regular scalar can have differing local/centered slopes.
@@ -539,15 +553,23 @@ __device__ double capillary_tetra_volume_fraction(const double* color,const int*
     double d=(.5-color[inside[1]])/(color[outside[1]]-color[inside[1]]);
     return cc*d+a*b*(1-d)+a*d*(1-cc);
 }
-__device__ double capillary_cell_area(int x,int y,int z,Params p,CapillaryFields c,double& volume){
-    // Physical grid-vertex colors are trilinear samples of cell-centered C.
-    // Six conforming tetrahedra triangulate C=.5 inside each physical cell;
-    // outer ghost extension supplies contact geometry without counting wall area.
+__device__ double capillary_vertex_color(int x,int y,int z,Params p,CapillaryFields c){
+    double sum=0;
+    for(int az=-1;az<=0;az++)for(int ay=-1;ay<=0;ay++)for(int ax=-1;ax<=0;ax++)
+        sum+=capillary_smooth_color(x+ax,y+ay,z+az,p,c);
+    return sum/8;
+}
+__global__ void capillary_sample_vertices(Params p,CapillaryFields c,double* colors){
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=p.nf)return;
+    int x,y,z;face_coords(i,p,x,y,z);colors[i]=capillary_vertex_color(x,y,z,p,c);
+}
+__device__ double capillary_cell_area(int x,int y,int z,Params p,CapillaryFields c,double& volume,const double* vertices=nullptr){
+    // Adjacent tetrahedral cells share each physical vertex color.
     CapillaryPoint point[8];double color[8];bool below=false,above=false;
     for(int k=0;k<8;k++){
-        int dx=k&1,dy=(k>>1)&1,dz=(k>>2)&1;point[k]={double(dx),double(dy),double(dz)};double sum=0;
-        for(int az=-1;az<=0;az++)for(int ay=-1;ay<=0;ay++)for(int ax=-1;ax<=0;ax++)sum+=capillary_smooth_color(x+dx+ax,y+dy+ay,z+dz+az,p,c);
-        color[k]=sum/8;below|=color[k]<.5;above|=color[k]>=.5;
+        int dx=k&1,dy=(k>>1)&1,dz=(k>>2)&1;point[k]={double(dx),double(dy),double(dz)};
+        color[k]=vertices?vertices[face(x+dx,y+dy,z+dz,p)]:capillary_vertex_color(x+dx,y+dy,z+dz,p,c);
+        below|=color[k]<.5;above|=color[k]>=.5;
     }
     double h3=double(p.h)*p.h*p.h;
     if(!below||!above){volume=above?h3:0;return 0;}
@@ -555,11 +577,11 @@ __device__ double capillary_cell_area(int x,int y,int z,Params p,CapillaryFields
     double area=0,fraction=0;for(int k=0;k<6;k++){area+=capillary_tetrahedron(point,color,tetra[k]);fraction+=capillary_tetra_volume_fraction(color,tetra[k]);}
     volume=fraction*h3/6;return area*double(p.h)*p.h;
 }
-__global__ void capillary_reconstruct_area(Params p,Fields f,CapillaryFields c){
+__global__ void capillary_reconstruct_area(Params p,Fields f,CapillaryFields c,const double* vertices=nullptr){
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=p.nc)return;int x,y,z;cell_coords(i,p,x,y,z);
-    c.area[i]=capillary_cell_area(x,y,z,p,c,c.volume[i]);
+    c.area[i]=capillary_cell_area(x,y,z,p,c,c.volume[i],vertices);
 }
-__global__ void capillary_geometry(Params p,Fields f,CapillaryFields c){
+__global__ void capillary_geometry(Params p,Fields f,CapillaryFields c,float* filtered=nullptr){
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=p.nc)return;int x,y,z;cell_coords(i,p,x,y,z);
     c.curvature[i]=0;c.method[i]=0;if(c.estimator_disagreement)c.estimator_disagreement[i]=0;
     if(!f.fluid[i])return;bool boundary=false;
@@ -569,7 +591,7 @@ __global__ void capillary_geometry(Params p,Fields f,CapillaryFields c){
     double curvature=0;unsigned failure_kind=0;CapillaryPoint crossing{};unsigned char method=5;V selected_ray{};
     bool resolved=capillary_surface_root(x,y,z,p,c,crossing,failure_kind,&selected_ray);
     bool differs=false;
-    if(resolved)resolved=capillary_projected_hessian(crossing,selected_ray,p,c,curvature,&differs);
+    if(resolved)resolved=capillary_projected_hessian(crossing,selected_ray,p,c,curvature,&differs,filtered);
     if(c.estimator_disagreement)c.estimator_disagreement[i]=differs;
     if(!resolved){
         atomicOr(f.flags,LAB_FLIP_CAPILLARY_UNRESOLVED);atomicAdd(c.crossing_failures+failure_kind,1u);
@@ -590,8 +612,12 @@ __global__ void capillary_finish(const CapillaryStats* blocks,unsigned n,Capilla
     __shared__ typename cub::BlockReduce<CapillaryStats,BLOCK>::TempStorage temp;
     s=cub::BlockReduce<CapillaryStats,BLOCK>(temp).Reduce(s,AddCapillaryStats{});if(!threadIdx.x)*out=s;
 }
-__global__ void assemble_capillary(Params p,Fields f,CapillaryFields c,double dt,double sigma){
+__global__ void assemble_capillary(Params p,Fields f,CapillaryFields c,double dt,double sigma,float* beginning=nullptr,const float* accepted_force=nullptr){
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=p.nc)return;
+    // Both projections use the same matrix. Seed the end solve with the
+    // current transfer pressure plus the previous accepted force contribution.
+    const double transfer=beginning?f.pressure[i]:0;
+    if(beginning)beginning[i]=float(transfer);
     f.pressure[i]=0;f.diagonal[i]=1;f.rhs[i]=0;if(!f.fluid[i])return;
     int x,y,z;cell_coords(i,p,x,y,z);double diagonal=0,boundary=0;
     for(int d=0;d<3;d++)for(int sign=-1;sign<=1;sign+=2){
@@ -600,13 +626,15 @@ __global__ void assemble_capillary(Params p,Fields f,CapillaryFields c,double dt
         if(f.fluid[j])diagonal+=1;else {double inverse=1/theta(i,j,f);diagonal+=inverse;boundary+=sigma*c.curvature[i]*inverse;}
     }
     double b=-double(p.rho)*p.h*p.h/dt*divergence(i,p,f)+boundary;
-    atomicAdd(f.component_sum+f.parent[i],b);atomicAdd(f.component_abs+f.parent[i],fabs(b));
-    if(!pinned(i,f)){f.diagonal[i]=diagonal;f.rhs[i]=b;if(!(diagonal>0))atomicOr(f.flags,LAB_FLIP_UNSUPPORTED_CELL);}
+    add_closed_component_rhs(i,b,f);
+    if(!pinned(i,f)){
+        if(beginning)f.pressure[i]=transfer+(accepted_force?accepted_force[i]:0);
+        f.diagonal[i]=diagonal;f.rhs[i]=b;if(!(diagonal>0))atomicOr(f.flags,LAB_FLIP_UNSUPPORTED_CELL);}
 }
 __global__ void project_capillary_faces(Params p,Fields f,CapillaryFields c,double dt,double sigma){
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=3*p.nf)return;unsigned a,b;int d=int(i/p.nf);
     if(!face_cells(i%p.nf,d,p,a,b)||f.solid[a]||f.solid[b]){f.velocity[i]=0;f.valid[i]=1;return;}
-    if(!f.fluid[a]&&!f.fluid[b]){f.valid[i]=0;return;}
+    if(!f.fluid[a]&&!f.fluid[b]){f.valid[i]=spray_face(i,a,b,f);return;}
     double gradient=f.pressure[b]-f.pressure[a];
     if(!f.fluid[a])gradient=(f.pressure[b]-sigma*c.curvature[b])/theta(b,a,f);
     if(!f.fluid[b])gradient=(sigma*c.curvature[a]-f.pressure[a])/theta(a,b,f);

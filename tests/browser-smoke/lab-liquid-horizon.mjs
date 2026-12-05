@@ -13,7 +13,7 @@ const output = process.env.SMOKE_OUTPUT_DIR ?? await mkdtemp(join(tmpdir(), 'liq
 const selection = process.env.SMOKE_PRESET ?? 'both', resolution = process.env.SMOKE_RESOLUTION ?? 'balanced';
 const maxWallSeconds = Number(process.env.SMOKE_MAX_WALL_SECONDS ?? 600);
 assert(['both', ...Object.keys(HORIZONS)].includes(selection));
-assert(['balanced', 'high'].includes(resolution));
+assert(['balanced', 'high', 'fast'].includes(resolution));
 assert(Number.isFinite(maxWallSeconds) && maxWallSeconds >= 10 && maxWallSeconds <= 3600);
 await mkdir(output, { recursive: true });
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE ?? 'playwright');
@@ -197,7 +197,10 @@ try {
   assert.equal(active(await api('/api/sessions')).length, 0, 'Use an isolated server without an active Galaxy');
   assert.equal(active(await api('/api/lab/sessions')).length, 0, 'Use an isolated server without an active laboratory');
   const catalog = await api('/api/lab/catalog');
-  browser = await chromium.launch({ args: ['--no-sandbox', '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
+  const graphics = process.env.LAB_HARDWARE_WEBGL === '1'
+    ? ['--ignore-gpu-blocklist', '--disable-software-rasterizer', '--use-angle=vulkan', '--enable-features=Vulkan', '--disable-vulkan-surface']
+    : ['--use-angle=swiftshader', '--enable-unsafe-swiftshader'];
+  browser = await chromium.launch({ args: ['--no-sandbox', '--use-gl=angle', ...graphics] });
   // Preserve the existing reference-pair command; each projection scene is
   // explicitly selected by preset ID, never silently substituted for SPH.
   for (const id of selection === 'both' ? ['drop-impact', 'gravity-maze'] : [selection]) {

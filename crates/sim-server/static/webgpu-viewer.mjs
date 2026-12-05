@@ -205,6 +205,7 @@ fn vs(@builtin(vertex_index) vi: u32) -> VSOut {
 @fragment
 fn fs(in: VSOut) -> @location(0) vec4f {
   let r2 = dot(in.uv, in.uv);
+  let edgeWidth = clamp(fwidth(r2), 0.3, 1.0);
   if (r2 > 1.0) {
     discard;
   }
@@ -214,7 +215,7 @@ fn fs(in: VSOut) -> @location(0) vec4f {
     return vec4f(in.color * (ring + core), 1.0);
   }
   if (u.style > 0.5 && in.marker >= 0.0) {
-    return vec4f(in.color * smoothstep(1.0, 0.7, r2), 1.0);
+    return vec4f(in.color * (1.0 - smoothstep(1.0 - edgeWidth, 1.0, r2)), 1.0);
   }
   let weight = 0.55 * exp(-r2 * 14.0) + 0.45 * exp(-r2 * 3.2);
   return vec4f(in.color * weight, 1.0);

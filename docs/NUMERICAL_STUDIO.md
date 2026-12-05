@@ -19,7 +19,7 @@ restart format.
 | Reference SPH milk-like drop impact | Single Newtonian liquid, gravity and capillarity | Rectangular tank; no resolved gas or air-film rebound |
 | Covered gravity maze | Gravity-driven SPH with sample transport, four baffles, surface tension disabled | Solid lid contains liquid; unmodeled gas stays at ambient pressure. Thin sheets, droplets and wetting are not validated |
 | Incompressible gravity maze | Quadratic MAC APIC transfer, projected RT0 advection, occupied-cell pressure faces | Constant density and no surface tension; closed water-like maze, not a milk-impact model |
-| Incompressible milk-drop impact — pending qualification | MAC APIC with physical capillary pressure and a particle-corrected persistent level set | R8/m3 passes 0.15 s; latest v20 fails the 0.30 s extension; subgrid films remain unresolved |
+| Incompressible milk-drop impact | MAC APIC with physical capillary pressure and a particle-corrected persistent level set | The balanced 60 mm release passed 1.00 s on GB10. Subgrid films remain unresolved. |
 | Incompressible capillary droplet — pending release acceptance | Isolated zero-gravity APIC drop with a particle-corrected persistent interface | Native reference passes are bounded; installed-release acceptance remains separate |
 | Reference SPH capillary droplet | Isolated drop without gravity | Static-current and pressure verification matter before splash claims |
 
@@ -43,10 +43,15 @@ field from projected beginning/end grid velocities. Pressure acts at occupied
 cell faces, not at a resolved subcell liquid surface. The pressure solver is
 multigrid-preconditioned CG (`mac_mgpcg`): exact Galerkin aggregation uses
 transpose restriction, omits aggregates that mix physical fluid components,
-and retains gauge elimination. Its fixed V-cycle uses two pre- and two
-post-smoothing weighted-Jacobi sweeps at weight 2/3, then 64 fixed Jacobi
-sweeps on the coarsest grid. This is a preconditioner; acceptance still checks
-the original fine-grid pressure residual and divergence.
+and retains gauge elimination. Two Chebyshev–Jacobi sweeps on the interval
+[0.5, 2] smooth each level before coarse correction and run in reverse order
+afterward. The coarse correction has a fixed weight of 1.7. The coarsest solve
+uses 64 Jacobi sweeps at weight 2/3.
+
+Midpoint boundaries give integer matrix coefficients that fit exactly in FP32.
+The finest level packs its diagonal and six neighbor flags into a 16-bit row.
+The two capillary pressure estimates use FP32 storage. Pressure, Krylov vectors,
+reductions, and the independently recomputed fine-grid residual use FP64.
 
 Density is prescribed and Mach number is inapplicable. Zero reported density
 variation therefore does not certify a compressibility test. Divergence and
@@ -78,10 +83,7 @@ exceeded its density and Mach limits at impact. Their pool footprints also
 differ. Archived lower-drop impact results below used 21 mm clearance and
 are not validation of this stronger APIC impact.
 
-**Broad-pool impact passes 0.15 s, but v20 fails its 0.30 s extension. These instructions do not
-announce a deployed or fully accepted capillary release.** Once a release
-containing the new presets is installed, open **Liquids**, choose
-**Incompressible MAC APIC**, then explicitly open one of:
+The 60 mm release passed [1.00 s of simulated time](../output/validation/drop-continuity-20261203/air.jsonl) on GB10. The older 21 mm trajectories are recorded below. Open **Liquids**, choose **Incompressible MAC APIC**, and select a scene.
 
 - **Incompressible milk-drop impact** (`drop-impact-flip`): a 6 mm-radius drop
   falls into a 60 mm-square pool under gravity and physical surface tension.
@@ -91,7 +93,7 @@ containing the new presets is installed, open **Liquids**, choose
 - **Incompressible capillary droplet** (`capillary-drop-flip`): an isolated drop
   in zero gravity; a stationary drop is not required to manufacture motion.
 
-Both offer Balanced only and default to milk-like display shading. Browsing
+The impact also offers Fast with a 60 × 96 × 60 grid and 1,482,464 material markers. Choose **Fast · 1 mm cells** in the physics quality selector to run the impact on this coarser grid. The isolated drop offers Balanced. Both default to milk-like display shading. Browsing
 does not replace the active run; the existing reference SPH experiments remain
 under **Reference WCSPH**. Display material and sample budget do not change
 surface tension, the physical clock or solver resolution.
@@ -106,6 +108,20 @@ Curvature, area, surface energy and interface volume describe the corrected
 field. The UI displays physical `σ` in N/m, the capillary timestep, reported
 surface energy and
 **level-set volume drift**, separately from **marker-CIC volume deviation**.
+The isolated APIC droplet also bounds drift from repeated advection and particle
+correction. Its pressure jump uses a three-tap binomial filter along each grid
+axis for the curvature derivatives at the unfiltered interface crossing. After
+both particle corrections, the solver measures the trial volume. At or above 0.5%
+drift and within the configured limit, it offsets the level-set field near the
+interface by the signed volume error divided by the measured area, capped at
+0.01 grid spacings per substep. It measures the candidate in scratch and accepts
+an offset only if the resulting volume lies between the raw and initial volumes.
+An overshoot gets one smaller trial. The solver then applies
+the energy, pressure, support and volume checks. The telemetry includes the
+raw volume error and the net signed volume adjustment. The constraint acts on
+the whole drop and cannot establish conservation of individual fragments.
+The pool uses the existing impact solver.
+
 The two volume checks independently retain their 3% limits; marker mass alone
 cannot establish either one. Correction counts and signed changes describe the
 last accepted substep's two correction passes, not total interface drift;
@@ -113,8 +129,14 @@ surface-energy change is charged as `σ × area change`. Configuration remains
 ABI2; candidate native diagnostics use ABI4 (448 bytes), while the streamed
 NLM1 packet remains version 1. The fixed 90-degree wall extension and
 Newtonian milk-like coefficients are not calibrated
-wetting, dairy rheology, air films or noncoalescing rebound. The visible surface
-still reconstructs streamed marker depths, not the native level-set mesh.
+wetting, dairy rheology, air films or noncoalescing rebound. Milk and water views of capillary APIC sessions raycast the accepted cell-centered level set.
+The browser opts into a sequence-matched LSV1 distance volume with one byte per cell,
+a zero value at code 128 and 16 codes per grid spacing. Scientific field colors and
+the particle view continue to use the canonical sampled markers. Legacy WebSocket
+clients receive the original NLM1 packet. The interactive capillary default streams
+32,768 markers alongside the full display grid. Live playback queues up to four accepted fields and blends adjacent surface states using the measured arrival cadence. Pausing and taking a capture present an accepted field directly.
+
+The capillary pressure grid includes the negative level-set cells and their marker-occupied surface layer. Detached spray outside this layer carries its deposited APIC velocity and receives gravity. Each resolved pressure boundary still requires a measured surface crossing and curvature. Air-side tracer transport retries from the accepted tracer positions when it needs additional velocity support. In the open rectangular impact tank, a distant tracer triggers a distance transform on the staggered grid. Each newly reached face averages its already-reached neighbors once for both projected time levels. The impact CFL check bounds the time-centered transport velocity using valid face speeds at each endpoint. Wall-flux and nonfinite checks still cover every face.
 
 Current [v19 non-impact tests](../output/validation/capillary-20260907/v19-nonimpact/report.json)
 pass all ten cases, including oscillation with **2.762%** frequency error. Its
@@ -260,6 +282,13 @@ Physics resolution selects a catalog-provided, admission-checked configuration w
 experiment is opened or reset. It changes CUDA work. Display sample budget,
 camera, field colors and render resolution do not change the physical state.
 
+Click a visible liquid surface or particle to poke it away from the camera.
+Right-click or Control-click to pull it toward you. Drag to orbit, Shift-drag
+to pan, and scroll to zoom. Each click applies a smooth local velocity impulse
+to material particles and advances one base step. A paused scene stays paused.
+Play shows the subsequent waves or droplet motion. The session records the
+number of impulses, and the APIC energy check includes their signed work.
+
 Galaxy WebGL and all Aero/Liquid presets use nonblocking GPU completion fences:
 only one render is outstanding, and incoming fields replace a single pending
 CPU frame until the GPU is ready. Galaxy retains its interpolation history;
@@ -280,7 +309,7 @@ sample budgets; they are not physical volume measurements or resolved optics.
 | Reference SPH milk-like impact | Balanced only | High has no full-horizon proof for this delivery |
 | Covered SPH maze | Balanced only | Earlier immutable build passed its 0.5 s browser horizon; High previously failed at 0.303592 s |
 | Incompressible MAC APIC maze | Balanced only | Separate experimental method; no refined-grid acceptance is implied |
-| Incompressible MAC APIC impact | Balanced R8/m3 only | V20 0.15 s passes, 0.30 s fails; final qualification pending; R6 rejected |
+| Incompressible MAC APIC impact | Balanced R8/m3 and Fast R6/m3 | The 60 mm release passed the fall, impact and waves through 1.00 s on GB10. |
 | Incompressible MAC APIC capillary drop | Balanced only | Native isolated-drop passes; final release acceptance remains pending |
 | Reference SPH isolated capillary drop | Balanced and High | Both exact catalog cases pass the documented 0.15 s static-drop gates |
 

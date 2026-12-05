@@ -108,6 +108,12 @@ void advection_controls(PlsProbe& probe){
     probe.clear(valid.p,3*probe.p.nf);probe.clear(probe.flags.p,sizeof(unsigned));
     pls_advect_positive<<<1,1,0,probe.stream>>>(probe.p,probe.f,probe.s,probe.phi.p,probe.positive.p,output.p,1,1.f);
     result("unsupported_positive_velocity_rejected",probe.download(probe.flags.p,1)[0]==LAB_FLIP_CAPILLARY_UNRESOLVED);
+    probe.clear(probe.flags.p,sizeof(unsigned));
+    pls_advect_positive<<<1,1,0,probe.stream>>>(probe.p,probe.f,probe.s,probe.phi.p,probe.positive.p,output.p,1,1.f,true);
+    result("missing_positive_velocity_requests_extension",probe.download(probe.flags.p,1)[0]==PLS_NEEDS_VELOCITY);
+    input[0].w=NAN;probe.upload(probe.positive.p,input);probe.clear(probe.flags.p,sizeof(unsigned));
+    pls_advect_positive<<<1,1,0,probe.stream>>>(probe.p,probe.f,probe.s,probe.phi.p,probe.positive.p,output.p,1,1.f,true);
+    result("nonfinite_positive_tracer_fails_without_extension",probe.download(probe.flags.p,1)[0]==LAB_FLIP_CAPILLARY_UNRESOLVED);
     probe.f.velocity=nullptr;probe.f.advection_start=nullptr;probe.f.valid=nullptr;probe.f.advection_valid=nullptr;
 }
 void inflection_controls(PlsProbe& probe){

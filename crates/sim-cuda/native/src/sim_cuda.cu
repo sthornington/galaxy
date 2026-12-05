@@ -14,7 +14,9 @@
 #include <vector>
 
 #include <cuda_runtime.h>
+#include <cuda/atomic>
 #include <cufft.h>
+#include <cub/util_allocator.cuh>
 #include <thrust/device_ptr.h>
 #include <thrust/system/cuda/execution_policy.h>
 #include <thrust/extrema.h>
@@ -139,7 +141,32 @@ struct GravityTreeNode {
   std::uint32_t end;
 };
 
+// Thrust operations in a simulation share one compute stream. CUB reuses
+// completed scratch allocations on that stream and also handles nested requests.
+struct ThrustScratch {
+  using value_type = char;
+  cub::CachingDeviceAllocator* pool;
+  cudaStream_t stream;
+
+  char* allocate(std::ptrdiff_t bytes) {
+    void* result = nullptr;
+    const auto status = pool->DeviceAllocate(&result, static_cast<std::size_t>(bytes), stream);
+    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+    return static_cast<char*>(result);
+  }
+  void deallocate(char* ptr, std::size_t) {
+    const auto status = pool->DeviceFree(ptr);
+    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+  }
+};
+
 struct DeviceState {
+  // Observation-only state copies share this cache with their owning solver.
+  std::shared_ptr<cub::CachingDeviceAllocator> thrust_pool =
+      std::make_shared<cub::CachingDeviceAllocator>(2, 9, 27, 128u << 20);
+  auto thrust_policy() const {
+    return thrust::cuda::par(ThrustScratch{thrust_pool.get(), compute_stream}).on(compute_stream);
+  }
   SimCudaCreateParams create_params{};
   std::uint64_t particle_count = 0;
   std::uint32_t galaxy_count = 0;
@@ -268,7 +295,7 @@ struct DeviceState {
   unsigned long long* interaction_stats = nullptr;
   int* gravity_parents = nullptr;
   int* gravity_right = nullptr;
-  int* gravity_levels = nullptr;
+  int* gravity_arrivals = nullptr;
   int* gravity_leaf_starts = nullptr;
   int* gravity_leaf_sizes = nullptr;
   GravityTreeNode* gravity_nodes = nullptr;
@@ -450,7 +477,7 @@ void destroy_state(DeviceState* state) {
   cudaFree(state->interaction_stats);
   cudaFree(state->gravity_parents);
   cudaFree(state->gravity_right);
-  cudaFree(state->gravity_levels);
+  cudaFree(state->gravity_arrivals);
   cudaFree(state->gravity_leaf_starts);
   cudaFree(state->gravity_leaf_sizes);
   cudaFree(state->gravity_nodes);
@@ -532,7 +559,7 @@ void fill_basic_diagnostics(const DeviceState& state,
   thrust::device_ptr<SimCudaParticle> begin(state.particles);
   thrust::device_ptr<SimCudaParticle> end = begin + state.particle_count;
   const DiagnosticsTotals totals = thrust::transform_reduce(
-      thrust::cuda::par.on(state.compute_stream),
+      state.thrust_policy(),
       begin,
       end,
       DiagnosticsTotalsAccessor{},
@@ -893,7 +920,7 @@ int update_simulation_domain_from_device(DeviceState* state,
     thrust::device_ptr<SimCudaParticle> begin(state->particles);
     thrust::device_ptr<SimCudaParticle> end = begin + state->particle_count;
     const DomainBounds bounds = thrust::transform_reduce(
-        thrust::cuda::par.on(state->compute_stream),
+        state->thrust_policy(),
         begin,
         end,
         DomainBoundsAccessor{},
@@ -966,7 +993,7 @@ std::uint32_t estimate_substeps_for_step(DeviceState* state,
     thrust::device_ptr<SimCudaParticle> begin(state->particles);
     thrust::device_ptr<SimCudaParticle> end = begin + state->particle_count;
     const double max_speed_kms = thrust::transform_reduce(
-        thrust::cuda::par.on(state->compute_stream),
+        state->thrust_policy(),
         begin,
         end,
         SpeedAccessor{},
@@ -1001,7 +1028,7 @@ std::uint32_t estimate_substeps_for_step(DeviceState* state,
     const double raw_substeps = predicted_displacement / std::max(allowed_displacement, 1.0e-6);
     const ParticleTimestepAccessor timestep{state->particles, state->accel_mag,
         state->smoothing_h, state->gas_accel, state->cfl_safety_factor};
-    const double particle_limit = thrust::transform_reduce(thrust::cuda::par.on(state->compute_stream),
+    const double particle_limit = thrust::transform_reduce(state->thrust_policy(),
         thrust::counting_iterator<std::uint64_t>(0), thrust::counting_iterator<std::uint64_t>(state->particle_count),
         timestep, std::numeric_limits<double>::infinity(), thrust::minimum<double>());
     const double required = std::max(raw_substeps, dt_myr / particle_limit);
@@ -2427,7 +2454,7 @@ int build_gas_structure(DeviceState* state,
   // order every substep).
   try {
     const auto copied_end = thrust::copy_if(
-        thrust::cuda::par.on(state->compute_stream),
+        state->thrust_policy(),
         thrust::counting_iterator<int>(0),
         thrust::counting_iterator<int>(static_cast<int>(state->particle_count)),
         thrust::device_pointer_cast(state->gas_indices),
@@ -2462,9 +2489,9 @@ int build_gas_structure(DeviceState* state,
       const auto begin = thrust::make_transform_iterator(
           thrust::device_pointer_cast(state->gas_indices), functor);
       const auto end = begin + state->gas_count;
-      gas_min[axis] = thrust::reduce(thrust::cuda::par.on(state->compute_stream),
+      gas_min[axis] = thrust::reduce(state->thrust_policy(),
                                      begin, end, 1.0e30, thrust::minimum<double>());
-      gas_max[axis] = thrust::reduce(thrust::cuda::par.on(state->compute_stream),
+      gas_max[axis] = thrust::reduce(state->thrust_policy(),
                                      begin, end, -1.0e30, thrust::maximum<double>());
     }
   } catch (const std::exception& error) {
@@ -2552,7 +2579,7 @@ int build_gas_structure(DeviceState* state,
   }
 
   try {
-    thrust::sort_by_key(thrust::cuda::par.on(state->compute_stream),
+    thrust::sort_by_key(state->thrust_policy(),
                         thrust::device_pointer_cast(state->gas_cell_ids),
                         thrust::device_pointer_cast(state->gas_cell_ids + state->gas_count),
                         thrust::device_pointer_cast(state->gas_sorted_canonical));
@@ -2625,7 +2652,7 @@ int build_gas_structure(DeviceState* state,
     std::uint32_t young_count = 0;
     try {
       const auto young_end = thrust::copy_if(
-          thrust::cuda::par.on(state->compute_stream),
+          state->thrust_policy(),
           thrust::counting_iterator<int>(0),
           thrust::counting_iterator<int>(static_cast<int>(state->particle_count)),
           thrust::device_pointer_cast(state->young_star_indices),
@@ -3675,7 +3702,7 @@ extern "C" int sim_cuda_diagnostics(void* handle, SimCudaDiagnostics* diagnostic
         state->galaxy_smbh_indices, state->galaxy_count, state->grav_const,
         std::min(0.3, state->opening_angle) * std::min(0.3, state->opening_angle)};
     diagnostics->estimated_potential_energy = thrust::transform_reduce(
-        thrust::cuda::par.on(state->compute_stream), thrust::counting_iterator<std::uint64_t>(0),
+        state->thrust_policy(), thrust::counting_iterator<std::uint64_t>(0),
         thrust::counting_iterator<std::uint64_t>(state->particle_count), accessor, 0.0, thrust::plus<double>());
     diagnostics->diagnostics_flags = 3;
     return 0;

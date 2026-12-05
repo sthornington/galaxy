@@ -97,6 +97,7 @@ enum LabLiquidStatusFlag {
 // clock remains meaningful, but diagnostics then returns a nonzero error.
 // A handle must be serialized by its caller (not used concurrently).
 int lab_liquid_create(const LabLiquidConfig*, void** handle, char* error, size_t error_capacity);
+int lab_liquid_impulse(void* handle, const double center_m[3], const double direction[3], char* error, size_t capacity);
 int lab_liquid_advance(void* handle, uint32_t base_steps, LabLiquidDiagnostics*, char* error, size_t error_capacity);
 int lab_liquid_diagnostics(void* handle, LabLiquidDiagnostics*, char* error, size_t error_capacity);
 // Uniformly samples FLUID particles only, stable canonical IDs; out_records

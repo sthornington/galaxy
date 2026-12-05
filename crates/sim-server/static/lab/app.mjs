@@ -19,6 +19,13 @@ try {
   renderer = createRenderer(node('field-canvas'), {
     onStatus: message => { node('render-status').textContent = message; },
     onError: error,
+    onLiquidClick: (impulse, pull) => {
+      const active = coordinator.active;
+      if (busy || !active || active.id !== streamedSession || active.module !== 'liquid' || !['paused', 'running'].includes(active.state)) return;
+      if (diagnosticsView(active).warnings.length) { status(warningStatus); return; }
+      if (!impulse) { status('Click directly on the liquid to poke or pull it.'); return; }
+      control('impulse', impulse, pull ? 'Pull' : 'Poke').catch(error);
+    },
     onFramePresented: revealPresentedFrame,
     onCapabilities: capabilities => {
       const option = [...node('liquid-style').options].find(item => item.value === 'surface');
@@ -33,7 +40,7 @@ try {
 } catch (failure) { node('render-status').textContent = failure.message; error(failure); }
 
 function disconnect() {
-  stream?.dispose(); stream = null; streamedSession = null; lastFrame = null;
+  renderer?.setPlaying(false); stream?.dispose(); stream = null; streamedSession = null; lastFrame = null;
   fieldRate.reset(); node('field-rate').textContent = '0 fields/s';
 }
 const coordinator = createSessionCoordinator({ api, onSummary: updateSummary, onDetach: disconnect });
@@ -48,6 +55,7 @@ function updateMode(mode, solver = renderScene?.solver) {
   document.body.dataset.mode = mode;
   node('aero-tools').hidden = mode !== 'aero'; node('particle-size-label').hidden = mode !== 'liquid';
   node('liquid-appearance').hidden = mode !== 'liquid';
+  node('liquid-input').hidden = mode !== 'liquid';
   node('surface-notice').hidden = mode !== 'liquid';
   node('resolution-label').textContent = mode === 'aero' ? 'Simulated cells' : solver?.projection ? 'Material markers' : 'Fluid particles';
   node('stability-label').textContent = mode === 'aero' ? 'CFL / Mach' : solver?.projection ? 'Pressure residual' : 'Mach / substeps';
@@ -83,7 +91,7 @@ function updateSummary(summary) {
   node('domain-caption').hidden = false;
   node('domain-dimensions').textContent = summary.bounds_m.slice(3).map((value, axis) => number(value - summary.bounds_m[axis])).join(' × ');
   node('session-state').textContent = summary.state.charAt(0).toUpperCase() + summary.state.slice(1);
-  node('session-id').textContent = summary.id.slice(0, 8);
+  node('session-id').textContent = summary.id.slice(0, 8) + (summary.liquid_impulses ? ' · impulses ' + summary.liquid_impulses : '');
   node('time').textContent = number(summary.time_s, 's');
   node('resolution').textContent = Number.isFinite(diagnostics.resolution) ? diagnostics.resolution.toLocaleString() : '—';
   node('dt').textContent = number(diagnostics.dt, 's');
@@ -101,6 +109,11 @@ function updateSummary(summary) {
   node('capillary-dt').textContent = interfaceInfo.sigma === 0 ? 'Not applicable' : number(interfaceInfo.capillaryDt, 's');
   node('surface-energy').textContent = number(interfaceInfo.surfaceEnergy, 'J');
   node('interface-volume-telemetry').hidden = !solver.projection || !interfaceInfo.enabled;
+  node('interface-volume-label').textContent = `Level-set volume drift · ${number((summary.config?.volume_warning_fraction ?? .03) * 100, '%')} limit`;
+  const volume = summary.diagnostics;
+  node('volume-control-note').textContent = volume?.interface_volume_control === 'bounded_level_set_offset'
+    ? `Before correction ${number(volume.raw_interface_volume_error * 100, '%')} · net volume adjustment ${number(volume.net_interface_volume_adjustment_m3, 'm³')}`
+    : 'Persistent interface · separate from marker-CIC volume';
   node('interface-volume-drift').textContent = number(interfaceInfo.interfaceVolumeDrift === null ? null : interfaceInfo.interfaceVolumeDrift * 100, '%');
   node('interface-volume-drift').title = `Current ${number(interfaceInfo.interfaceVolume, 'm³')} · initial ${number(interfaceInfo.initialInterfaceVolume, 'm³')}`;
   node('interface-correction-telemetry').hidden = !interfaceInfo.particleCorrected;
@@ -127,7 +140,7 @@ function updateSummary(summary) {
   node('stability-warning').textContent = diagnostics.warnings.join(' ');
   node('model-description').textContent = summary.module === 'aero'
     ? 'D3Q19 two-relaxation-time lattice Boltzmann. Low-Mach, weakly compressible viscous flow. Field slices and velocity glyphs show Eulerian samples, not material trajectories. Obstacles are smooth display meshes of a voxelized boundary.'
-    : solver.projection ? `Incompressible MAC-grid pressure projection with ${solver.apic ? 'pure affine particle-in-cell (APIC) material-marker transfer; no PIC/FLIP blend' : 'legacy PIC/FLIP material-marker transfer'}.${summary.projection_method === 'mac_mgpcg' ? ' Multigrid-preconditioned conjugate gradients solve the fine-grid pressure equation.' : ''} Density is prescribed, not a measured compressibility result; Mach is not applicable. ${interfaceInfo.experimental ? `Experimental physical surface tension is enabled in this solver (σ = ${number(interfaceInfo.sigma, 'N/m')}).` : interfaceInfo.sigma === 0 ? 'Surface tension is disabled for this configuration.' : interfaceInfo.capabilityUnreported ? 'A surface-tension coefficient is configured, but this session has not reported the required capillarity capability.' : 'Surface-tension capability is not reported for this configuration.'} No air model or noncoalescing air-film bounce is implied. Surface mode reconstructs marker depths for display; presentation materials do not change the physical forces.`
+    : solver.projection ? `Incompressible MAC-grid pressure projection with ${solver.apic ? 'pure affine particle-in-cell (APIC) material-marker transfer; no PIC/FLIP blend' : 'legacy PIC/FLIP material-marker transfer'}.${summary.projection_method === 'mac_mgpcg' ? ' Multigrid-preconditioned conjugate gradients solve the fine-grid pressure equation.' : ''} Density is prescribed, not a measured compressibility result; Mach is not applicable. ${interfaceInfo.experimental ? `Experimental physical surface tension is enabled in this solver (σ = ${number(interfaceInfo.sigma, 'N/m')}).` : interfaceInfo.sigma === 0 ? 'Surface tension is disabled for this configuration.' : interfaceInfo.capabilityUnreported ? 'A surface-tension coefficient is configured, but this session has not reported the required capillarity capability.' : 'Surface-tension capability is not reported for this configuration.'} No air model or noncoalescing air-film bounce is implied. ${interfaceInfo.enabled ? 'Milk and water show the simulated liquid interface.' : 'The surface is reconstructed from displayed marker depths.'}`
     : `Weakly-compressible SPH with gravity, viscosity${summary.config?.surface_tension_n_m > 0 ? ', capillarity' : ''} and pressure-supported solid boundaries.${summary.config?.surface_tension_n_m === 0 ? ' Surface tension is disabled for this configuration.' : ''} Particle mode shows SPH samples; surface mode filters their displayed depths, not additional simulated geometry or a validated optical model.`;
   node('model-limits').textContent = (summary.limitations ?? []).join(' ') || (summary.module === 'aero'
     ? 'Reference and boundary conditions are scenario-specific. This is not a validated aircraft-performance or high-Reynolds-number turbulence model.'
@@ -152,8 +165,13 @@ function updateSummary(summary) {
     if (selectedPreset && matchesLibrary(summary, libraryMode, librarySolver)) selectResolution(selectedPreset, summary.config);
     node('empty-state').hidden = true;
     status(requiresReset ? warningStatus : summary.state === 'running' ? 'Simulation running. Camera and display controls remain independent.' : 'Paused. Play to evolve the field, or step through one physical update.');
+    node('surface-notice').textContent = summary.config.module === 'liquid_flip' && summary.config.surface_tension_n_m > 0
+      ? 'Milk and water follow the simulated interface. Displayed samples control particle and field-color views.'
+      : 'The surface is reconstructed from displayed samples. Thin features can disappear at low sample counts.';
     const id = summary.id;
-    stream = createFrameStream({ id,
+    const budget = String(summary.preview_budget);
+    if (Array.from(node('display-quality').options).some(option => option.value === budget)) node('display-quality').value = budget;
+    stream = createFrameStream({ id, surface: summary.config.module === 'liquid_flip' && summary.config.surface_tension_n_m > 0,
       onFrame: frame => {
         if (coordinator.active?.id !== id || frame.module !== summary.module) return;
         addDerivedRanges(frame, renderScene);
@@ -163,6 +181,7 @@ function updateSummary(summary) {
       onError: failure => { if (coordinator.active?.id === id) error(failure); },
     });
   }
+  renderer?.setPlaying(summary.state === 'running');
   if (requiresReset) status(warningStatus);
 }
 
@@ -240,6 +259,7 @@ function showLibrary(mode) {
   updateLibraryNotice();
   if (coordinator.active) updateSummary(coordinator.active);
 }
+let chosenPreviewBudget = null;
 async function openPreset(preset, reset = false) {
   if (busy || !renderer) return;
   const active = coordinator.active;
@@ -250,20 +270,24 @@ async function openPreset(preset, reset = false) {
     const qualityId = node('physics-quality').value;
     const resolution = preset.resolutions?.find(item => item.id === qualityId);
     status('Creating a new numerical experiment…');
-    const summary = await api.create({ preset_id: preset.id, config: reset && qualityId === 'current' ? active.config : resolution?.config ?? preset.config, preview_budget: Number(node('display-quality').value) });
+    const config = reset && qualityId === 'current' ? active.config : resolution?.config ?? preset.config;
+    const previewBudget = chosenPreviewBudget ?? (config.module === 'liquid_flip' && config.surface_tension_n_m > 0 ? 32768 : 131072);
+    const summary = await api.create({ preset_id: preset.id, config, preview_budget: previewBudget });
     selectedPreset = preset; selectResolution(preset);
     busy = false; coordinator.attach(summary);
     for (const card of document.querySelectorAll('[data-preset]')) card.classList.toggle('active', card.dataset.preset === preset.id);
   } finally { busy = false; if (coordinator.active) updateSummary(coordinator.active); }
 }
-async function control(action, body) {
+async function control(action, body, impulseLabel) {
   if (busy || !coordinator.active) return;
   if (['play', 'step'].includes(action) && diagnosticsView(coordinator.active).warnings.length > 0) { status(warningStatus); return; }
   if (action === 'stop' && coordinator.active.time_s > 0 && !window.confirm('End this unsaved laboratory experiment? Your separate Galaxy session will not be changed.')) return;
   busy = true; updateSummary(coordinator.active);
   try {
     const summary = await coordinator.control(action, body);
-    if (summary?.id === coordinator.active?.id && action !== 'stop') status(action === 'preview'
+    if (summary?.id === coordinator.active?.id && action === 'impulse') {
+      status(summary.diagnostics.warnings.length ? warningStatus : impulseLabel + ' applied. ' + (summary.state === 'paused' ? 'Advanced one step and paused.' : 'Simulation running.'));
+    } else if (summary?.id === coordinator.active?.id && action !== 'stop') status(action === 'preview'
       ? 'Display sample updated without changing the physical state.'
       : summary.state === 'running' ? 'Simulation running. Camera and display controls remain independent.' : 'Paused. Play to evolve the field, or step through one physical update.');
   }
@@ -279,7 +303,10 @@ for (const button of document.querySelectorAll('[data-camera]')) button.addEvent
 for (const id of ['show-domain', 'show-obstacle', 'show-plane', 'show-flow', 'slice-axis', 'slice-position', 'particle-size', 'liquid-style']) node(id).addEventListener('input', configure);
 node('liquid-material').addEventListener('input', () => { materialTouched = true; configure(); });
 node('color-field').addEventListener('input', colorFieldChanged);
-node('display-quality').addEventListener('change', () => control('preview', { budget: Number(node('display-quality').value) }).catch(error));
+node('display-quality').addEventListener('change', () => {
+  chosenPreviewBudget = Number(node('display-quality').value);
+  control('preview', { budget: chosenPreviewBudget }).catch(error);
+});
 for (const action of ['play', 'pause', 'step', 'stop']) node(action).addEventListener('click', () => control(action, action === 'step' ? { steps: 1 } : {}).catch(error));
 node('reset').addEventListener('click', () => { if (selectedPreset) openPreset(selectedPreset, true).catch(error); });
 node('capture').addEventListener('click', async () => {

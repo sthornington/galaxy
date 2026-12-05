@@ -23,9 +23,11 @@ fn all_presets_bind_create_step_sample_destroy() {
             let preview = solver.sample(32768).unwrap();
             assert!(preview.iter().flatten().all(|v| v.is_finite()));
             if let LabConfig::Liquid(c) = resolution.config {
-                assert!(preview
-                    .iter()
-                    .all(|p| p[6] > 0.5 * c.rest_density_kg_m3 as f32));
+                assert!(
+                    preview
+                        .iter()
+                        .all(|p| p[6] > 0.5 * c.rest_density_kg_m3 as f32)
+                );
                 assert_eq!(
                     before.len(),
                     preview.len(),
@@ -215,20 +217,49 @@ fn flip_capillary_abi_timestep_energy_and_sampling_contract() {
         };
         let mut solver = GpuLab::new(&LabConfig::LiquidFlip(c)).unwrap();
         let initial = solver.diagnostics().unwrap();
+        let mut preview = Vec::new();
+        solver.append_surface(&mut preview).unwrap();
+        assert_eq!(&preview[..4], b"LSV1");
+        assert_eq!(preview.len(), 16 + c.cells() as usize);
+        let dims = c.grid_size();
+        for (axis, n) in dims.iter().enumerate() {
+            assert_eq!(&preview[4 + 4 * axis..8 + 4 * axis], &n.to_le_bytes());
+        }
+        let [x, y, z] = c
+            .droplet_center_m
+            .map(|v| (v / c.spacing_m).floor() as usize);
+        assert!(preview[16 + x + dims[0] as usize * (y + dims[1] as usize * z)] < 128);
+        assert!(preview[16..].iter().any(|&v| v > 128));
         let area = initial.details["surface_area_m2"].as_f64().unwrap();
         assert!(area > 0.0);
         assert_eq!(initial.details["native_diagnostics_abi_version"], 4);
         assert_eq!(initial.details["interface_rebuilt_from_markers"], false);
-        assert_eq!(initial.details["interface_reconstruction"], "particle_corrected_advected_level_set");
-        assert_eq!(initial.details["interface_particle_correction"], "two_sign_escaped_particle_level_set");
-        assert_eq!(initial.details["interface_correction_changes_zero_set"], true);
+        assert_eq!(
+            initial.details["interface_reconstruction"],
+            "particle_corrected_advected_level_set"
+        );
+        assert_eq!(
+            initial.details["interface_particle_correction"],
+            "two_sign_escaped_particle_level_set"
+        );
+        assert_eq!(
+            initial.details["interface_correction_changes_zero_set"],
+            true
+        );
         assert!(initial.details["pls_positive_tracers"].as_u64().unwrap() > 0);
-        for field in ["pls_negative_escaped", "pls_positive_escaped", "pls_corrected_grid_nodes",
-            "pls_reseeded_positive_tracers"] {
+        for field in [
+            "pls_negative_escaped",
+            "pls_positive_escaped",
+            "pls_corrected_grid_nodes",
+            "pls_reseeded_positive_tracers",
+        ] {
             assert_eq!(initial.details[field], 0, "{id}: nonzero initial {field}");
         }
-        for field in ["pls_correction_volume_change_m3", "pls_correction_area_change_m2",
-            "pls_correction_surface_energy_change_j"] {
+        for field in [
+            "pls_correction_volume_change_m3",
+            "pls_correction_area_change_m2",
+            "pls_correction_surface_energy_change_j",
+        ] {
             assert_eq!(initial.details[field], 0.0, "{id}: nonzero initial {field}");
         }
         assert!(initial.details["interface_volume_m3"].as_f64().unwrap() > 0.0);
@@ -265,9 +296,16 @@ fn flip_capillary_abi_timestep_energy_and_sampling_contract() {
             final_state.warnings
         );
         assert_eq!(final_state.mass_kg, initial.mass_kg);
-        assert_eq!(final_state.details["pls_diagnostics_epoch"], "last_accepted_substep");
-        let correction_area = final_state.details["pls_correction_area_change_m2"].as_f64().unwrap();
-        let correction_energy = final_state.details["pls_correction_surface_energy_change_j"].as_f64().unwrap();
+        assert_eq!(
+            final_state.details["pls_diagnostics_epoch"],
+            "last_accepted_substep"
+        );
+        let correction_area = final_state.details["pls_correction_area_change_m2"]
+            .as_f64()
+            .unwrap();
+        let correction_energy = final_state.details["pls_correction_surface_energy_change_j"]
+            .as_f64()
+            .unwrap();
         assert!((correction_energy - c.surface_tension_n_m * correction_area).abs() <= 1e-14);
         assert!(
             final_state.details["relative_interface_volume_error"]
@@ -489,5 +527,108 @@ fn flip_substep_cap_retains_exact_accepted_prefix_and_rejects_further_work() {
     eprintln!(
         "FLIP step-cap rollback: retained {} s / one accepted substep / zero completed base steps; canonical state frozen across terminal retry",
         accepted.time_s
+    );
+}
+
+#[test]
+#[ignore = "requires exclusive CUDA test window"]
+fn liquid_surface_impulses_change_local_velocities_and_survive_integration() {
+    for id in ["capillary-drop", "capillary-drop-flip"] {
+        let config = catalog().into_iter().find(|p| p.id == id).unwrap().config;
+        let (mut center, radius) = match &config {
+            LabConfig::Liquid(c) => (c.droplet_center_m, c.droplet_radius_m),
+            LabConfig::LiquidFlip(c) => (c.droplet_center_m, c.droplet_radius_m),
+            _ => unreachable!(),
+        };
+        center[2] += radius;
+        for sign in [-1.0, 1.0] {
+            let mut solver = GpuLab::new(&config).unwrap();
+            let before = solver.sample(32768).unwrap();
+            let initial = solver.diagnostics().unwrap();
+            let impulse = sim_lab::LiquidImpulse {
+                center_m: center,
+                direction: [0., 0., sign],
+            };
+            solver.impulse(impulse).unwrap();
+            let changed = solver.sample(32768).unwrap();
+            let mut moved = 0;
+            for (a, b) in before.iter().zip(&changed) {
+                assert_eq!(&a[..5], &b[..5]);
+                let dv = f64::from(b[5] - a[5]) * sign;
+                assert!((0.0..=0.240001).contains(&dv));
+                if dv > 0.0 {
+                    assert!(f64::from(b[2]) > center[2] - radius);
+                    moved += 1;
+                }
+            }
+            assert!(moved > 20 && moved < before.len() / 2);
+            let kicked = solver.diagnostics().unwrap();
+            assert!(kicked.kinetic_energy_j > initial.kinetic_energy_j);
+            let after = solver.advance(8).unwrap();
+            assert_eq!(after.completed_steps, 8);
+            assert!(after.warnings.is_empty(), "{id}: {:?}", after.warnings);
+            assert!(after.details["momentum_kg_m_s"][2].as_f64().unwrap() * sign > 0.0);
+            assert!((after.mass_kg / initial.mass_kg - 1.0).abs() < 1e-8);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires exclusive CUDA test window"]
+fn repeated_droplet_impulses_preserve_both_volume_checks() {
+    let config = catalog()
+        .into_iter()
+        .find(|p| p.id == "capillary-drop-flip")
+        .unwrap()
+        .config;
+    let target = 1000;
+    let mut solver = GpuLab::new(&config).unwrap();
+    let mut d = solver.diagnostics().unwrap();
+    for stroke in include_str!("fixtures/droplet_volume_strokes.csv")
+        .lines()
+        .skip(1)
+    {
+        let values: Vec<f64> = stroke.split(',').map(|s| s.parse().unwrap()).collect();
+        let step = values[0] as u64;
+        d = solver.advance((step - d.completed_steps) as u32).unwrap();
+        assert!(d.warnings.is_empty());
+        solver
+            .impulse(sim_lab::LiquidImpulse {
+                center_m: values[1..4].try_into().unwrap(),
+                direction: values[4..7].try_into().unwrap(),
+            })
+            .unwrap();
+    }
+    while d.completed_steps < target {
+        let remaining = target - d.completed_steps;
+        d = solver.advance(remaining.min(20) as u32).unwrap();
+        assert!(d.warnings.is_empty(), "{:?}", d.warnings);
+        for field in [
+            "relative_interface_volume_error",
+            "max_abs_raw_interface_volume_error",
+            "relative_volume_error",
+        ] {
+            assert!(d.details[field].as_f64().unwrap().abs() < 0.03_f64);
+        }
+        let raw = d.details["raw_interface_volume_error"].as_f64().unwrap();
+        let corrected = d.details["relative_interface_volume_error"]
+            .as_f64()
+            .unwrap();
+        assert!(corrected.abs() <= raw.abs() + 1e-10 && corrected * raw >= -1e-10);
+        assert!(
+            d.details["interface_volume_offset_m"]
+                .as_f64()
+                .unwrap()
+                .abs()
+                <= 0.010001 * 0.0005
+        );
+    }
+    assert!((d.time_s - 1.).abs() < 1e-9);
+    assert!(
+        d.details["net_interface_volume_adjustment_m3"]
+            .as_f64()
+            .unwrap()
+            .abs()
+            > 0.
     );
 }

@@ -73,6 +73,9 @@ pub fn encode_frame(meta: &FrameMetadata<'_>, records: &[[f32; 8]]) -> Result<Ve
     out.extend_from_slice(&meta.sampling_generation.to_le_bytes());
     out.extend_from_slice(&0_u32.to_le_bytes());
     debug_assert_eq!(out.len(), HEADER_BYTES);
+    #[cfg(target_endian = "little")]
+    out.extend_from_slice(bytemuck::cast_slice(records));
+    #[cfg(target_endian = "big")]
     for record in records {
         for value in record {
             out.extend_from_slice(&value.to_le_bytes());

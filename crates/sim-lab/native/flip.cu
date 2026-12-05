@@ -1,4 +1,5 @@
 #include "flip.h"
+#include <type_traits>
 #include <cuda_runtime.h>
 #include <cub/block/block_reduce.cuh>
 #include <algorithm>
@@ -80,6 +81,7 @@ __host__ __device__ float component(V a,int d){return d==0?a.x:d==1?a.y:a.z;}
 __host__ __device__ V axis_vector(int d,float a){return {d==0?a:0,d==1?a:0,d==2?a:0};}
 struct Box {V lo,hi;};
 struct Particle {V x,v;float pressure;};
+#include "liquid_impulse.cuh"
 struct Affine {V row[3];};
 #if defined(LAB_FLIP_APIC)
 // Full quadratic support can fold around a solid corner into an air node
@@ -104,6 +106,7 @@ struct Fields {
     unsigned* unsupported_reasons;FailureProbe* failure_probe;
     const Affine* affine;Affine* next_affine;
     const unsigned* apic_map=nullptr;
+    bool capillary_spray=false;
 };
 struct Scalar {double rz,denom,rr,bb,beta,alpha;unsigned converged,invalid,iterations,pad;};
 struct Reduction {double a,b,c;};
@@ -193,6 +196,11 @@ __global__ void make_solids(Params p,Fields f){
     int x,y,z;cell_coords(i,p,x,y,z);V point{(x+.5f)*p.h,(y+.5f)*p.h,(z+.5f)*p.h};
     bool solid=false;for(unsigned k=0;k<p.nboxes;k++)solid|=in_box(point,p.boxes[k]);f.solid[i]=solid;
 }
+#if defined(LAB_FLIP_APIC)
+__device__ bool interior_apic_stencil(int x,int y,int z,Params p){
+    return p.nboxes==0&&x>0&&y>0&&z>0&&x+2<p.nx&&y+2<p.ny&&z+2<p.nz;
+}
+#endif
 #if defined(LAB_FLIP_P2G_WARP)
 __device__ void apic_warp_deposit(Fields f,unsigned node,float weight,float momentum){
     // Only lanes reaching this same node-loop iteration participate. Fixed
@@ -211,38 +219,78 @@ __device__ void apic_warp_deposit(Fields f,unsigned node,float weight,float mome
     }
     if(rank==0){atomicAdd(f.face_weight+node,weight);atomicAdd(f.velocity+node,momentum);}
 }
+// Inside the tank all 27 stencil offsets preserve the same partition of
+// warp lanes. Compute the shuffle partners once for that staggered stencil.
+__device__ void apic_interior_stencil(Params p,Fields f,int d,int ix,int iy,int iz,V s,V affine,float velocity){
+    const unsigned base=face(ix,iy,iz,p)+d*p.nf;
+    const unsigned peers=__match_any_sync(__activemask(),base),lane=threadIdx.x%32;
+    const unsigned rank=__popc(peers&((1u<<lane)-1u)),size=__popc(peers);
+    unsigned partners=0,additions=0,stages=0;
+    for(unsigned offset=1;offset<size;offset*=2,stages++){
+        const unsigned other=rank+offset;
+        const unsigned source=other<size?__fns(peers,0,int(other+1)):lane;
+        partners|=source<<(5*stages);
+        if(other<size&&(rank&(2*offset-1u))==0)additions|=1u<<stages;
+    }
+    float wx[3],wy[3],wz[3];
+    #pragma unroll
+    for(int i=0;i<3;i++){
+        wx[i]=quadratic(s.x-(ix+i));wy[i]=quadratic(s.y-(iy+i));wz[i]=quadratic(s.z-(iz+i));
+    }
+    for(int z=0;z<3;z++)for(int y=0;y<3;y++)for(int x=0;x<3;x++){
+        const unsigned node=base+x+(p.nx+1)*(y+(p.ny+1)*z);
+        V r{(ix+x-s.x)*p.h,(iy+y-s.y)*p.h,(iz+z-s.z)*p.h};
+        float weight=wx[x]*wy[y]*wz[z];
+        float momentum=weight==0?0:weight*((velocity+dot(affine,r))-component(p.transfer_reference,d));
+        for(unsigned stage=0;stage<stages;stage++){
+            const unsigned source=(partners>>(5*stage))&31u;
+            float w=__shfl_sync(peers,weight,source),m=__shfl_sync(peers,momentum,source);
+            if(additions&(1u<<stage)){weight+=w;momentum+=m;}
+        }
+        if(rank==0&&weight>0){atomicAdd(f.face_weight+node,weight);atomicAdd(f.velocity+node,momentum);}
+    }
+}
 #endif
 // Normalizing the cell-center scatter over non-solid support preserves the
 // deposited marker volume, including markers next to a closed wall. Clamping
 // is ONLY for a separately reported geometric reconstruction, never inventory.
-template<bool VelocityTransfer>
+template<bool VelocityTransfer, bool GeometryTransfer = true>
 __global__ void scatter(Params p,Fields f,const Particle* particles,float marker_volume){
     unsigned id=blockIdx.x*blockDim.x+threadIdx.x;if(id>=p.np)return;Particle a=particles[id];
-    int material_x=int(floorf(a.x.x/p.h)),material_y=int(floorf(a.x.y/p.h)),material_z=int(floorf(a.x.z/p.h));
-    if(!cell_inside(material_x,material_y,material_z,p)){atomicOr(f.flags,LAB_FLIP_OUTSIDE_GRID);return;}
-    unsigned material_cell=cell(material_x,material_y,material_z,p);
-    if(f.solid[material_cell]){atomicOr(f.flags,LAB_FLIP_WALL_PENETRATION);return;}
-    atomicExch(f.occupied+material_cell,1u);
-    V q=a.x*(1/p.h)-V{.5f,.5f,.5f};int bx=int(floorf(q.x)),by=int(floorf(q.y)),bz=int(floorf(q.z));
-    float sum=0;
-    for(int z=bz;z<=bz+1;z++)for(int y=by;y<=by+1;y++)for(int x=bx;x<=bx+1;x++)
-        if(cell_inside(x,y,z,p)&&!f.solid[cell(x,y,z,p)])sum+=tent(q.x-x)*tent(q.y-y)*tent(q.z-z);
-    if(!(sum>0)||!finite_v(a.x)||!finite_v(a.v)){atomicOr(f.flags,LAB_FLIP_INVALID_STATE);return;}
-    float volume_scale=marker_volume/(p.h*p.h*p.h*sum);
-    for(int z=bz;z<=bz+1;z++)for(int y=by;y<=by+1;y++)for(int x=bx;x<=bx+1;x++)
-        if(cell_inside(x,y,z,p)&&!f.solid[cell(x,y,z,p)])atomicAdd(f.fraction+cell(x,y,z,p),volume_scale*tent(q.x-x)*tent(q.y-y)*tent(q.z-z));
+    if constexpr (GeometryTransfer) {
+        int material_x=int(floorf(a.x.x/p.h)),material_y=int(floorf(a.x.y/p.h)),material_z=int(floorf(a.x.z/p.h));
+        if(!cell_inside(material_x,material_y,material_z,p)){atomicOr(f.flags,LAB_FLIP_OUTSIDE_GRID);return;}
+        unsigned material_cell=cell(material_x,material_y,material_z,p);
+        if(f.solid[material_cell]){atomicOr(f.flags,LAB_FLIP_WALL_PENETRATION);return;}
+        atomicExch(f.occupied+material_cell,1u);
+        V q=a.x*(1/p.h)-V{.5f,.5f,.5f};int bx=int(floorf(q.x)),by=int(floorf(q.y)),bz=int(floorf(q.z));
+        float sum=0;
+        for(int z=bz;z<=bz+1;z++)for(int y=by;y<=by+1;y++)for(int x=bx;x<=bx+1;x++)
+            if(cell_inside(x,y,z,p)&&!f.solid[cell(x,y,z,p)])sum+=tent(q.x-x)*tent(q.y-y)*tent(q.z-z);
+        if(!(sum>0)||!finite_v(a.x)||!finite_v(a.v)){atomicOr(f.flags,LAB_FLIP_INVALID_STATE);return;}
+        float volume_scale=marker_volume/(p.h*p.h*p.h*sum);
+        for(int z=bz;z<=bz+1;z++)for(int y=by;y<=by+1;y++)for(int x=bx;x<=bx+1;x++)
+            if(cell_inside(x,y,z,p)&&!f.solid[cell(x,y,z,p)])atomicAdd(f.fraction+cell(x,y,z,p),volume_scale*tent(q.x-x)*tent(q.y-y)*tent(q.z-z));
+    }
     if constexpr (!VelocityTransfer) return;
     for(int d=0;d<3;d++){
         V s=a.x*(1/p.h)-V{d==0?0:.5f,d==1?0:.5f,d==2?0:.5f};
 #if defined(LAB_FLIP_APIC)
         int ix=int(floorf(s.x+.5f))-1,iy=int(floorf(s.y+.5f))-1,iz=int(floorf(s.z+.5f))-1;
+        // Every face in an interior stencil of an empty rectangular tank maps to itself.
+        const bool interior=interior_apic_stencil(ix,iy,iz,p);
+        const V affine_row=f.affine[id].row[d];
+#if defined(LAB_FLIP_P2G_WARP)
+        if(interior){apic_interior_stencil(p,f,d,ix,iy,iz,s,affine_row,component(a.v,d));continue;}
+#endif
         for(int z=iz;z<=iz+2;z++)for(int y=iy;y<=iy+2;y++)for(int x=ix;x<=ix+2;x++){
             float w=quadratic(s.x-x)*quadratic(s.y-y)*quadratic(s.z-z);if(w==0)continue;
             unsigned j=0;float sign=1;bool fixed=false;
-            if(!map_apic_node(x,y,z,d,p,f,j,sign,fixed)){atomicOr(f.flags,LAB_FLIP_UNSUPPORTED_CELL);continue;}
+            if(interior) j=face(x,y,z,p)+d*p.nf;
+            else if(!map_apic_node(x,y,z,d,p,f,j,sign,fixed)){atomicOr(f.flags,LAB_FLIP_UNSUPPORTED_CELL);continue;}
             if(fixed)continue; // prescribed-zero DOF: the wall absorbs its impulse
             V r={(x-s.x)*p.h,(y-s.y)*p.h,(z-s.z)*p.h};
-            float momentum=component(a.v,d)+dot(f.affine[id].row[d],r);
+            float momentum=component(a.v,d)+dot(affine_row,r);
             // Subtract a common velocity AFTER the signed wall fold. Mass and
             // momentum atomics need not serialize in the same order; constant
             // fields still deposit exact zero residual instead of two rounded
@@ -263,13 +311,27 @@ __global__ void scatter(Params p,Fields f,const Particle* particles,float marker
 #endif
     }
 }
-__global__ void classify(Params p,Fields f){
+__global__ void classify(Params p,Fields f,const float* phi){
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=p.nc)return;
 #if defined(LAB_FLIP_OCCUPIED_SURFACE)
-    // Classic marker-and-cell geometry experiment: a cell is liquid iff it
-    // contains a material marker. Its free interface is the cell FACE, not the
-    // CIC .5 contour. theta() below implements that distinct geometry exactly.
-    f.fluid[i]=!f.solid[i]&&f.occupied[i];
+    // A negative level-set sample represents bulk liquid. Retain marker cells
+    // sharing a trilinear patch with that liquid as the occupied surface layer.
+    // Detached subcell spray still carries mass and momentum, but cannot define
+    // a pressure jump at a surface crossing that the grid does not resolve.
+    bool liquid=f.occupied[i]!=0;
+    if(phi){
+        liquid=phi[i]<=0;
+        if(!liquid&&f.occupied[i]){
+            int x,y,z;cell_coords(i,p,x,y,z);
+            for(int dz=-1;dz<=1&&!liquid;dz++)
+                for(int dy=-1;dy<=1&&!liquid;dy++)
+                    for(int dx=-1;dx<=1&&!liquid;dx++){
+                        const int xx=x+dx,yy=y+dy,zz=z+dz;
+                        liquid=cell_inside(xx,yy,zz,p)&&phi[cell(xx,yy,zz,p)]<=0;
+                    }
+        }
+    }
+    f.fluid[i]=!f.solid[i]&&liquid;
 #else
     f.fluid[i]=!f.solid[i]&&f.fraction[i]>.5f;
 #endif
@@ -299,11 +361,67 @@ __global__ void extrapolate(Params p,Fields f,const float* input,const unsigned 
     }
     if(count){output[i]=sum/count;output_valid[i]=1;}
 }
+// In an unobstructed tank the open faces for each velocity component form a
+// rectangular lattice. Three separable Manhattan-distance sweeps give the
+// exact layer in the existing six-neighbour synchronous extrapolation.
+__global__ void velocity_distance_lines(Params p,Fields f,unsigned* distance,int axis,unsigned unreachable){
+    const unsigned dims[]={unsigned(p.nx+1),unsigned(p.ny+1),unsigned(p.nz+1)};
+    const unsigned length=dims[axis],lines=p.nf/length;
+    unsigned thread=blockIdx.x*blockDim.x+threadIdx.x;if(thread>=3*lines)return;
+    const unsigned component=thread/lines,line=thread%lines;
+    const unsigned stride=axis==0?1:(axis==1?dims[0]:dims[0]*dims[1]);
+    const unsigned base=component*p.nf+(line/stride)*stride*length+line%stride;
+    unsigned nearest=unreachable;
+    for(unsigned k=0;k<length;k++){
+        unsigned i=base+k*stride;
+        unsigned previous=axis==0?(f.valid[i]&&open_face(i%p.nf,component,p,f)?0:unreachable):distance[i];
+        nearest=min(previous,nearest+1);distance[i]=nearest;
+    }
+    for(unsigned k=length-1;k>0;k--){
+        unsigned i=base+(k-1)*stride;
+        nearest=min(distance[i],nearest+1);distance[i]=nearest;
+    }
+}
+// Count then group unresolved open faces by layer. Each face appears once.
+template<bool Group>
+__global__ void velocity_layer_indices(Params p,Fields f,const unsigned* distance,unsigned limit,unsigned* counts,unsigned* indices){
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=3*p.nf||f.valid[i])return;
+    unsigned layer=distance[i];
+    if(layer>limit||!open_face(i%p.nf,i/p.nf,p,f))return;
+    unsigned slot=atomicAdd(counts+layer,1u);
+    if constexpr(Group)indices[slot]=i;
+}
+__global__ void extend_velocity_layer(Params p,Fields f,const unsigned* distance,const unsigned* indices,unsigned count,unsigned layer){
+    unsigned index=blockIdx.x*blockDim.x+threadIdx.x;if(index>=count)return;
+    unsigned i=indices[index],component=i/p.nf,local=i%p.nf;
+    int x,y,z;face_coords(local,p,x,y,z);float end_sum=0,start_sum=0;unsigned donors=0;
+    for(int axis=0;axis<3;axis++)for(int sign=-1;sign<=1;sign+=2){
+        int xx=x+(axis==0)*sign,yy=y+(axis==1)*sign,zz=z+(axis==2)*sign;
+        if(xx<0||yy<0||zz<0||xx>p.nx||yy>p.ny||zz>p.nz)continue;
+        unsigned node=face(xx,yy,zz,p),j=node+component*p.nf;
+        if(distance[j]<layer&&open_face(node,component,p,f)){
+            end_sum+=f.velocity[j];start_sum+=f.advection_start[j];donors++;
+        }
+    }
+    if(!donors){atomicOr(f.flags,LAB_FLIP_INVALID_STATE);return;}
+    f.velocity[i]=end_sum/donors;f.advection_start[i]=start_sum/donors;
+    f.valid[i]=1;f.advection_valid[i]=1;
+}
+// Called only for open faces with air on both sides. A marker-only cell
+// deposits actual APIC momentum. Carry that velocity and its gravity impulse
+// through projection, and let extrapolation fill the remaining air faces.
+__device__ bool spray_face(unsigned i,unsigned a,unsigned b,Fields f){
+    return f.capillary_spray&&(f.occupied[a]||f.occupied[b])&&f.face_weight[i]>1e-15f;
+}
 __global__ void apply_body_forces(Params p,Fields f,float dt){
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=3*p.nf)return;
     int d=int(i/p.nf);unsigned local=i%p.nf,a,b;
     if(!face_cells(local,d,p,a,b)||f.solid[a]||f.solid[b]){f.work_velocity[i]=0;return;}
-    if(!f.fluid[a]&&!f.fluid[b]){f.work_velocity[i]=f.velocity[i];return;}
+    if(!f.fluid[a]&&!f.fluid[b]){
+        f.work_velocity[i]=f.velocity[i];
+        if(spray_face(i,a,b,f))f.work_velocity[i]+=dt*component(p.gravity,d);
+        return;
+    }
     int x,y,z;face_coords(local,p,x,y,z);float u=f.velocity[i],lap=0;
     for(int axis=0;axis<3;axis++)for(int sign=-1;sign<=1;sign+=2){
         int xx=x+(axis==0)*sign,yy=y+(axis==1)*sign,zz=z+(axis==2)*sign;
@@ -356,6 +474,15 @@ __device__ double divergence(unsigned i,Params p,Fields f){
     sum+=double(f.velocity[2*p.nf+face(x,y,z+1,p)])-double(f.velocity[2*p.nf+face(x,y,z,p)]);
     return sum/p.h;
 }
+// Only an enclosed component has a pressure gauge and a compatibility
+// constraint. Open components can exchange flux at the free surface.
+__device__ void add_closed_component_rhs(unsigned i,double b,Fields f){
+    unsigned root=f.parent[i];
+    if(!f.has_air[root]){
+        atomicAdd(f.component_sum+root,b);
+        atomicAdd(f.component_abs+root,fabs(b));
+    }
+}
 __global__ void assemble(Params p,Fields f,double dt){
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=p.nc)return;
     f.pressure[i]=0;f.diagonal[i]=1;f.rhs[i]=0;
@@ -366,7 +493,7 @@ __global__ void assemble(Params p,Fields f,double dt){
         unsigned j=cell(xx,yy,zz,p);if(f.solid[j])continue;diagonal+=f.fluid[j]?1:1/theta(i,j,f);
     }
     double b=-double(p.rho)*p.h*p.h/dt*divergence(i,p,f);
-    atomicAdd(f.component_sum+f.parent[i],b);atomicAdd(f.component_abs+f.parent[i],fabs(b));
+    add_closed_component_rhs(i,b,f);
     if(!pinned(i,f)){f.diagonal[i]=diagonal;f.rhs[i]=b;if(!(diagonal>0))atomicOr(f.flags,LAB_FLIP_UNSUPPORTED_CELL);}
 }
 __global__ void check_compatibility(Params p,Fields f){
@@ -383,9 +510,9 @@ __global__ void apply_matrix(Params p,Fields f,const double* xvalue,double* out)
     }
     out[i]=value;
 }
-__global__ void initialize_pcg(Params p,Fields f){
+__global__ void initialize_pcg(Params p,Fields f,bool zero_guess){
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=p.nc)return;
-    f.residual[i]=f.rhs[i]-f.product[i];f.z[i]=f.residual[i]/f.diagonal[i];f.search[i]=f.z[i];
+    f.residual[i]=zero_guess?f.rhs[i]:f.rhs[i]-f.product[i];f.z[i]=f.residual[i]/f.diagonal[i];f.search[i]=f.z[i];
 }
 // mode0: initialization/true residual; mode1: search.Asearch; mode2: new rz/rr.
 __global__ void reduce_pcg(Params p,Fields f,Reduction* block,int mode){
@@ -401,11 +528,12 @@ __global__ void reduce_pcg(Params p,Fields f,Reduction* block,int mode){
     // Inactive rows are identity with exactly zero RHS/search/residual. Avoid
     // spending the GB10's limited FP64 throughput on those known-zero terms.
     if(active){if(mode==1)value.a=f.search[i]*f.product[i];
-        else value={f.residual[i]*f.z[i],f.residual[i]*f.residual[i],f.rhs[i]*f.rhs[i]};}
+        else value={f.residual[i]*f.z[i],f.residual[i]*f.residual[i],mode==0?f.rhs[i]*f.rhs[i]:0};}
     __shared__ typename cub::BlockReduce<Reduction,BLOCK>::TempStorage temp;
     value=cub::BlockReduce<Reduction,BLOCK>(temp).Reduce(value,AddReduction{});if(!threadIdx.x)block[blockIdx.x]=value;
 }
 __global__ void finish_pcg(const Reduction* blocks,unsigned n,Scalar* scalar,int mode,double tolerance){
+    if(mode!=0&&(scalar->converged||scalar->invalid))return;
     Reduction value{};for(unsigned i=threadIdx.x;i<n;i+=blockDim.x)value=AddReduction{}(value,blocks[i]);
     __shared__ typename cub::BlockReduce<Reduction,BLOCK>::TempStorage temp;
     value=cub::BlockReduce<Reduction,BLOCK>(temp).Reduce(value,AddReduction{});
@@ -429,15 +557,36 @@ __global__ void update_pcg(Params p,Fields f,const Scalar* scalar){
 __global__ void update_search(Params p,Fields f,const Scalar* scalar){
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=p.nc||!f.fluid[i]||scalar->converged||scalar->invalid)return;f.search[i]=f.z[i]+scalar->beta*f.search[i];
 }
+__global__ void store_force_pressure(unsigned nc,const double* end,const float* begin,float* force){
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=nc)return;
+    const float candidate=float(end[i]-begin[i]);
+    force[i]=isfinite(candidate)?candidate:0;
+}
 __global__ void true_residual(Params p,Fields f){unsigned i=blockIdx.x*blockDim.x+threadIdx.x;if(i<p.nc){f.residual[i]=f.rhs[i]-f.product[i];f.z[i]=f.residual[i]/f.diagonal[i];}}
 #if defined(LAB_FLIP_MULTIGRID)
 #include "flip_multigrid.cuh"
+#if defined(LAB_FLIP_OCCUPIED_SURFACE)
+__global__ void pcg_search_product(Params p,Fields f,const uint16_t* stencil,const Scalar* state,Reduction* blocks){
+    if(state->converged||state->invalid)return;
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    unsigned row=i<p.nc?stencil[i]:0;
+    double dot=0;
+    if(row){
+        double value=mg_fine_product(i,row,f.search,p.nx,p.nx*p.ny);
+        f.product[i]=value;dot=f.search[i]*value;
+    }else if(i<p.nc)f.product[i]=f.search[i];
+    __shared__ typename cub::BlockReduce<double,BLOCK>::TempStorage temp;
+    if(__syncthreads_or(row!=0))dot=cub::BlockReduce<double,BLOCK>(temp).Sum(dot);
+    if(threadIdx.x==0)blocks[blockIdx.x]={dot,0,0};
+}
+#endif
 #endif
 __global__ void project_faces(Params p,Fields f,double dt){
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=3*p.nf)return;
     unsigned local=i%p.nf,a,b;int d=int(i/p.nf);
     if(!face_cells(local,d,p,a,b)||f.solid[a]||f.solid[b]){f.velocity[i]=0;f.valid[i]=1;return;}
-    if(!f.fluid[a]&&!f.fluid[b]){f.valid[i]=0;return;}
+    if(!f.fluid[a]&&!f.fluid[b]){f.valid[i]=spray_face(i,a,b,f);return;}
     double gradient=f.pressure[b]-f.pressure[a];
     if(!f.fluid[a])gradient=f.pressure[b]/theta(b,a,f);
     if(!f.fluid[b])gradient=-f.pressure[a]/theta(a,b,f);
@@ -582,8 +731,10 @@ __device__ V gather_apic(V position,Params p,Fields f,const float* values,const 
     for(int d=0;d<3;d++){
         V q=position*(1/p.h)-V{d==0?0:.5f,d==1?0:.5f,d==2?0:.5f};
         int ix=int(floorf(q.x+.5f))-1,iy=int(floorf(q.y+.5f))-1,iz=int(floorf(q.z+.5f))-1;
+        const bool interior=interior_apic_stencil(ix,iy,iz,p);
         unsigned ref_index=0;float ref_sign=1;bool ref_fixed=false;
-        if(!map_apic_node(ix+1,iy+1,iz+1,d,p,f,ref_index,ref_sign,ref_fixed)){*okay=false;apic_bad_node(detail,1,d,ix+1,iy+1,iz+1,ref_index,p);}
+        if(interior)ref_index=face(ix+1,iy+1,iz+1,p)+d*p.nf;
+        else if(!map_apic_node(ix+1,iy+1,iz+1,d,p,f,ref_index,ref_sign,ref_fixed)){*okay=false;apic_bad_node(detail,1,d,ix+1,iy+1,iz+1,ref_index,p);}
         float reference=0;if(!ref_fixed){if(!valid[ref_index]){*okay=false;apic_bad_node(detail,2,d,ix+1,iy+1,iz+1,ref_index,p);}reference=ref_sign*values[ref_index];}
         // Partition of unity and zero first moment make this algebraically
         // identical to sum(w*u), sum(w*u*r), while preserving constant fields
@@ -592,7 +743,8 @@ __device__ V gather_apic(V position,Params p,Fields f,const float* values,const 
         for(int z=iz;z<=iz+2;z++)for(int y=iy;y<=iy+2;y++)for(int x=ix;x<=ix+2;x++){
             float w=quadratic(q.x-x)*quadratic(q.y-y)*quadratic(q.z-z);if(w==0)continue;
             unsigned index=0;float sign=1;bool fixed=false;
-            if(!map_apic_node(x,y,z,d,p,f,index,sign,fixed)){*okay=false;apic_bad_node(detail,1,d,x,y,z,index,p);continue;}
+            if(interior)index=face(x,y,z,p)+d*p.nf;
+            else if(!map_apic_node(x,y,z,d,p,f,index,sign,fixed)){*okay=false;apic_bad_node(detail,1,d,x,y,z,index,p);continue;}
             float u=0;if(!fixed){if(!valid[index]){*okay=false;apic_bad_node(detail,2,d,x,y,z,index,p);}u=sign*values[index];}
             float weighted=w*(u-reference);velocity+=weighted;V r{(x-q.x)*p.h,(y-q.y)*p.h,(z-q.z)*p.h};moment=moment+r*weighted;
         }
@@ -756,31 +908,52 @@ struct AddWallStats {
     }
 };
 #endif
-__global__ void measure_wall(Params p,Fields f,Stats* blocks){
+// RT0 uses the mean of the two projected velocities on each face. Each
+// component in a cell interpolates between its two face values. Air extension
+// is a convex average of valid sources at each endpoint, including spray.
+double rt0_transport_speed_bound(V start,V end){
+    double x=.5*(double(start.x)+end.x);
+    double y=.5*(double(start.y)+end.y);
+    double z=.5*(double(start.z)+end.z);
+    return std::sqrt(x*x+y*y+z*z);
+}
+__global__ void measure_wall(Params p,Fields f,Stats* blocks,bool valid_speed_only=false){
+    unsigned local=blockIdx.x*blockDim.x+threadIdx.x;
+    unsigned i=local+blockIdx.y*p.nf;
+    unsigned block=blockIdx.x+blockIdx.y*gridDim.x;
 #if defined(LAB_FLIP_WALL_REDUCTION)
-    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;WallStats s{};if(i<3*p.nf){
-        s.max_speed=fabsf(f.velocity[i]);if(!open_face(i%p.nf,int(i/p.nf),p,f))s.max_wall=s.max_speed;
+    WallStats s{};
+#else
+    Stats s=empty_stats();
+#endif
+    if(local<p.nf){
+        const float speed=fabsf(f.velocity[i]);
+        s.max_speed=valid_speed_only&&!f.valid[i]?0:speed;
+        if(!open_face(local,int(blockIdx.y),p,f))s.max_wall=speed;
         if(!isfinite(f.velocity[i]))s.invalid=LAB_FLIP_INVALID_STATE;
     }
+#if defined(LAB_FLIP_WALL_REDUCTION)
     __shared__ typename cub::BlockReduce<WallStats,BLOCK>::TempStorage temp;
     s=cub::BlockReduce<WallStats,BLOCK>(temp).Reduce(s,AddWallStats{});
     if(!threadIdx.x){
         // The outer reduction retains its unchanged Stats ABI. Fields not
         // measured by this pass have exactly their original neutral values.
-        Stats out=empty_stats();out.max_speed=s.max_speed;out.max_wall=s.max_wall;out.invalid=s.invalid;blocks[blockIdx.x]=out;
+        Stats out=empty_stats();out.max_speed=s.max_speed;out.max_wall=s.max_wall;out.invalid=s.invalid;blocks[block]=out;
     }
 #else
-    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;Stats s=empty_stats();if(i<3*p.nf){
-        s.max_speed=fabsf(f.velocity[i]);if(!open_face(i%p.nf,int(i/p.nf),p,f))s.max_wall=s.max_speed;
-        if(!isfinite(f.velocity[i]))s.invalid=LAB_FLIP_INVALID_STATE;
-    }
-    __shared__ typename cub::BlockReduce<Stats,BLOCK>::TempStorage temp;s=cub::BlockReduce<Stats,BLOCK>(temp).Reduce(s,AddStats{});if(!threadIdx.x)blocks[blockIdx.x]=s;
+    __shared__ typename cub::BlockReduce<Stats,BLOCK>::TempStorage temp;s=cub::BlockReduce<Stats,BLOCK>(temp).Reduce(s,AddStats{});if(!threadIdx.x)blocks[block]=s;
 #endif
 }
 __global__ void finish_stats(const Stats* blocks,unsigned count,Stats* out){
-    Stats s=empty_stats();for(unsigned i=threadIdx.x;i<count;i+=blockDim.x)s=AddStats{}(s,blocks[i]);
-    __shared__ typename cub::BlockReduce<Stats,BLOCK>::TempStorage temp;s=cub::BlockReduce<Stats,BLOCK>(temp).Reduce(s,AddStats{});if(!threadIdx.x)*out=s;
+    Stats s=empty_stats();blocks+=blockIdx.x*count;for(unsigned i=threadIdx.x;i<count;i+=blockDim.x)s=AddStats{}(s,blocks[i]);
+    __shared__ typename cub::BlockReduce<Stats,BLOCK>::TempStorage temp;s=cub::BlockReduce<Stats,BLOCK>(temp).Reduce(s,AddStats{});if(!threadIdx.x)out[blockIdx.x]=s;
 }
+// Display-only narrow band in units of h/16. The solver retains its full precision field.
+__global__ void pack_surface_distance(const float* phi,unsigned cells,float h,unsigned char* out){
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<cells)out[i]=static_cast<unsigned char>(128+__float2int_rn(fminf(127.f,fmaxf(-127.f,phi[i]*(16.f/h)))));
+}
+
 __global__ void sample_particles(const Particle* particles,unsigned count,unsigned n,float density,float* out){
     unsigned k=blockIdx.x*blockDim.x+threadIdx.x;if(k>=n)return;unsigned i=unsigned(uint64_t(k)*count/n);Particle a=particles[i];float* row=out+size_t(k)*8;
     row[0]=a.x.x;row[1]=a.x.y;row[2]=a.x.z;row[3]=a.v.x;row[4]=a.v.y;row[5]=a.v.z;row[6]=density;row[7]=a.pressure;
@@ -832,6 +1005,7 @@ struct Solver {
     Buffer<Particle> current,next;Buffer<unsigned> contacts,parent,has_air,flags,occupied;
     Buffer<float> fraction,velocity,old_velocity,face_weight,work_velocity,samples,advection_start;
     Buffer<unsigned char> solid,fluid,valid,work_valid,old_valid,advection_valid;
+    Buffer<float> beginning_pressure,accepted_force_pressure;
     Buffer<double> pressure,diagonal,rhs,residual,z,search,product,component_sum,component_abs;
     Buffer<Reduction> reductions;Buffer<Scalar> scalar;Buffer<Stats> stats_blocks,stats_result;
     Buffer<unsigned long long> advection_air_count;
@@ -840,7 +1014,7 @@ struct Solver {
     Buffer<unsigned> apic_map_cache;
     CapillaryFields capillary{};
     Buffer<float> capillary_concentration,capillary_curvature;
-    Buffer<V> capillary_normal;Buffer<double> capillary_area,capillary_volume;
+    Buffer<V> capillary_normal;Buffer<double> capillary_area,capillary_volume,capillary_vertices;
     Buffer<float> current_phi,next_phi,phi_forward,phi_distance_work;
     Buffer<unsigned> phi_pinned;
     Buffer<unsigned char> phi_band,phi_band_work,phi_forward_valid;
@@ -851,10 +1025,12 @@ struct Solver {
     Buffer<unsigned char> capillary_disagreement;
     Buffer<float> current_negative_radius,next_negative_radius,pls_minus,pls_plus;
     Buffer<float4> current_positive,next_positive,work_positive;
-    Buffer<unsigned char> pls_negative_escaped,pls_positive_escaped,pls_changed;
+    Buffer<unsigned char> pls_interior,pls_negative_escaped,pls_positive_escaped,pls_changed;
     Buffer<unsigned> pls_positive_slots,pls_positive_owner,pls_count;
     Buffer<unsigned long long> pls_counters;
     PlsFields pls{};PlsTrial pending_pls{},last_pls{};
+    Buffer<unsigned> velocity_distance,velocity_indices,velocity_layer_counts;
+    std::vector<unsigned> velocity_counts,velocity_offsets;
     unsigned positive_count=0,positive_capacity=0;
     // Scratch is reusable only while it describes the fully accepted state.
     // Pointer identity alone is insufficient: IC replacement and PLS writes
@@ -882,7 +1058,9 @@ struct Solver {
     uint64_t nonfluid_marker_stage_count=0;
     uint64_t projection_trial_count=0;
     double accepted_grid_cfl_hint_s=1e30;
-    double initial_total_energy_J=0,total_energy_J=0,max_relative_total_energy_gain_seen=0,energy_absolute_floor_J=0;
+    LabDropVolumeDiagnostics drop_volume{};
+    bool isolated_capillary_drop() const {return config.scenario==3 && config.surface_tension_n_m>0;}
+    double interaction_work_J=0,initial_total_energy_J=0,total_energy_J=0,max_relative_total_energy_gain_seen=0,energy_absolute_floor_J=0;
     unsigned cells_blocks()const{return (p.nc+BLOCK-1)/BLOCK;}
     unsigned face_blocks()const{return (3*p.nf+BLOCK-1)/BLOCK;}
     unsigned marker_blocks()const{return (p.np+BLOCK-1)/BLOCK;}
@@ -903,7 +1081,7 @@ struct Solver {
             }
         }
         require(!host.empty(),"FLIP initial region contains no markers");p.np=unsigned(host.size());marker_volume=std::pow(c.spacing_m,3)/(m*m*m);marker_mass=marker_volume*c.rest_density_kg_m3;
-        current.alloc(p.np);next.alloc(p.np);contacts.alloc(p.np);samples.alloc(size_t(p.np)*8);
+        current.alloc(p.np);next.alloc(p.np);contacts.alloc(p.np);samples.alloc(std::max(size_t(std::min(p.np,1048576u))*8,(size_t(p.nc)+3)/4));
 #if defined(LAB_FLIP_APIC)
         current_affine.alloc(p.np);next_affine.alloc(p.np);clear(current_affine.p,p.np*sizeof(Affine));clear(next_affine.p,p.np*sizeof(Affine));
 #endif
@@ -911,24 +1089,28 @@ struct Solver {
         velocity.alloc(3*p.nf);old_velocity.alloc(3*p.nf);face_weight.alloc(3*p.nf);work_velocity.alloc(3*p.nf);valid.alloc(3*p.nf);work_valid.alloc(3*p.nf);old_valid.alloc(3*p.nf);
         advection_start.alloc(3*p.nf);advection_valid.alloc(3*p.nf);
         pressure.alloc(p.nc);diagonal.alloc(p.nc);rhs.alloc(p.nc);residual.alloc(p.nc);z.alloc(p.nc);search.alloc(p.nc);product.alloc(p.nc);component_sum.alloc(p.nc);component_abs.alloc(p.nc);
-        reductions.alloc(cells_blocks());scalar.alloc(1);stats_blocks.alloc(std::max({cells_blocks(),face_blocks(),marker_blocks()}));stats_result.alloc(1);
+        reductions.alloc(cells_blocks());scalar.alloc(1);stats_blocks.alloc(std::max({cells_blocks(),3*((p.nf+BLOCK-1)/BLOCK),marker_blocks()}));stats_result.alloc(3);
         advection_air_count.alloc(1);clear(advection_air_count.p,sizeof(unsigned long long));
         unsupported_reasons.alloc(6);failure_probe.alloc(1);clear(unsupported_reasons.p,6*sizeof(unsigned));
         check(cudaMemsetAsync(failure_probe.p,0xff,sizeof(FailureProbe),stream),"initialize FLIP failed-marker probe");
         f={fraction.p,velocity.p,old_velocity.p,face_weight.p,work_velocity.p,advection_start.p,solid.p,fluid.p,valid.p,work_valid.p,old_valid.p,advection_valid.p,parent.p,has_air.p,flags.p,occupied.p,
             pressure.p,diagonal.p,rhs.p,residual.p,z.p,search.p,product.p,component_sum.p,component_abs.p,advection_air_count.p,unsupported_reasons.p,failure_probe.p,current_affine.p,next_affine.p};
+#if defined(LAB_FLIP_OCCUPIED_SURFACE)
+        f.capillary_spray=c.surface_tension_n_m>0;
+#endif
         if(c.surface_tension_n_m>0){
+            beginning_pressure.alloc(p.nc);accepted_force_pressure.alloc(p.nc);
             capillary_concentration.alloc(p.nc);capillary_normal.alloc(p.nc);capillary_curvature.alloc(p.nc);capillary_area.alloc(p.nc);capillary_method.alloc(p.nc);
             capillary_blocks.alloc(cells_blocks());capillary_result.alloc(1);
             capillary_band_curvature.alloc(p.nc);capillary_band_valid.alloc(p.nc);capillary_crossing_failures.alloc(3);
-            capillary_volume.alloc(p.nc);current_phi.alloc(p.nc);next_phi.alloc(p.nc);phi_forward.alloc(p.nc);
+            capillary_volume.alloc(p.nc);capillary_vertices.alloc(p.nf);current_phi.alloc(p.nc);next_phi.alloc(p.nc);phi_forward.alloc(p.nc);
             phi_band.alloc(p.nc);phi_band_work.alloc(p.nc);phi_forward_valid.alloc(p.nc);
             phi_distance_work.alloc(p.nc);phi_pinned.alloc(p.nc);
             capillary_disagreement.alloc(p.nc);
             capillary={capillary_concentration.p,capillary_normal.p,capillary_curvature.p,capillary_area.p,capillary_method.p,capillary_band_curvature.p,capillary_band_valid.p,capillary_crossing_failures.p,capillary_volume.p};
             capillary.estimator_disagreement=capillary_disagreement.p;
             current_negative_radius.alloc(p.np);next_negative_radius.alloc(p.np);pls_negative_escaped.alloc(p.np);
-            pls_minus.alloc(p.nc);pls_plus.alloc(p.nc);pls_changed.alloc(p.nc);pls_positive_slots.alloc(p.nc);pls_count.alloc(1);pls_counters.alloc(PLS_COUNTER_COUNT);
+            pls_interior.alloc(p.nc);pls_minus.alloc(p.nc);pls_plus.alloc(p.nc);pls_changed.alloc(p.nc);pls_positive_slots.alloc(p.nc);pls_count.alloc(1);pls_counters.alloc(PLS_COUNTER_COUNT);
             pls_positive_owner.alloc(size_t(27)*p.nc);
             pls={pls_minus.p,pls_plus.p,pls_negative_escaped.p,nullptr,pls_changed.p,pls_positive_slots.p,pls_count.p,pls_counters.p};
             pls.positive_owner=pls_positive_owner.p;
@@ -1006,15 +1188,25 @@ struct Solver {
 #endif
         p.transfer_reference=diag.mass_kg>0?V{float(diag.momentum_kg_m_s[0]/diag.mass_kg),float(diag.momentum_kg_m_s[1]/diag.mass_kg),float(diag.momentum_kg_m_s[2]/diag.mass_kg)}:vector(config.initial_velocity_m_s);
         f.affine=a==current.p?current_affine.p:next_affine.p;f.next_affine=next_affine.p;
-        clear(flags.p,sizeof(unsigned));clear(fraction.p,p.nc*sizeof(float));clear(occupied.p,p.nc*sizeof(unsigned));clear(velocity.p,3*p.nf*sizeof(float));clear(face_weight.p,3*p.nf*sizeof(float));
-        scatter<true><<<marker_blocks(),BLOCK,0,stream>>>(p,f,a,float(marker_volume));classify<<<cells_blocks(),BLOCK,0,stream>>>(p,f);
+        clear(flags.p,sizeof(unsigned));
+        clear(velocity.p,3*p.nf*sizeof(float));clear(face_weight.p,3*p.nf*sizeof(float));
+        if(reuse){
+            // The acceptance check already scattered these exact marker positions.
+            scatter<true,false><<<marker_blocks(),BLOCK,0,stream>>>(p,f,a,float(marker_volume));
+        }else{
+            clear(fraction.p,p.nc*sizeof(float));clear(occupied.p,p.nc*sizeof(unsigned));
+            scatter<true><<<marker_blocks(),BLOCK,0,stream>>>(p,f,a,float(marker_volume));
+        }
+        classify<<<cells_blocks(),BLOCK,0,stream>>>(p,f,a==current.p?current_phi.p:next_phi.p);
         normalize_faces<<<face_blocks(),BLOCK,0,stream>>>(p,f);extrapolate_velocity();
         check(cudaMemcpyAsync(old_velocity.p,velocity.p,3*p.nf*sizeof(float),cudaMemcpyDeviceToDevice,stream),"save pre-force FLIP grid");
         check(cudaMemcpyAsync(old_valid.p,valid.p,3*p.nf*sizeof(unsigned char),cudaMemcpyDeviceToDevice,stream),"save pre-force FLIP validity");
         // Initialized for read-only transfer probes; physical advancement
         // replaces this with the divergence-free beginning-of-step field.
-        check(cudaMemcpyAsync(advection_start.p,velocity.p,3*p.nf*sizeof(float),cudaMemcpyDeviceToDevice,stream),"initialize FLIP advection start");
-        check(cudaMemcpyAsync(advection_valid.p,valid.p,3*p.nf*sizeof(unsigned char),cudaMemcpyDeviceToDevice,stream),"initialize FLIP advection validity");
+        if(!reuse_accepted_capillary){
+            check(cudaMemcpyAsync(advection_start.p,velocity.p,3*p.nf*sizeof(float),cudaMemcpyDeviceToDevice,stream),"initialize FLIP advection start");
+            check(cudaMemcpyAsync(advection_valid.p,valid.p,3*p.nf*sizeof(unsigned char),cudaMemcpyDeviceToDevice,stream),"initialize FLIP advection validity");
+        }
         if(config.surface_tension_n_m>0&&!reuse)reconstruct_capillary(a==current.p?current_phi.p:next_phi.p);
     }
     void build_geometry(const Particle* a,bool reuse_post_pls_area=false){
@@ -1030,8 +1222,12 @@ struct Solver {
         // the identical CIC arithmetic without redundant APIC transfer work.
         clear(flags.p,sizeof(unsigned));clear(fraction.p,p.nc*sizeof(float));clear(occupied.p,p.nc*sizeof(unsigned));
         scatter<false><<<marker_blocks(),BLOCK,0,stream>>>(p,f,a,float(marker_volume));
-        classify<<<cells_blocks(),BLOCK,0,stream>>>(p,f);
+        classify<<<cells_blocks(),BLOCK,0,stream>>>(p,f,a==current.p?current_phi.p:next_phi.p);
         if(config.surface_tension_n_m>0)reconstruct_capillary(a==current.p?current_phi.p:next_phi.p,reuse_area);
+    }
+    void reconstruct_area(){
+        capillary_sample_vertices<<<(p.nf+BLOCK-1)/BLOCK,BLOCK,0,stream>>>(p,capillary,capillary_vertices.p);
+        capillary_reconstruct_area<<<cells_blocks(),BLOCK,0,stream>>>(p,f,capillary,capillary_vertices.p);
     }
     void reconstruct_capillary(const float* phi=nullptr,bool reuse_area=false){
         invalidate_capillary_reuse();
@@ -1042,8 +1238,11 @@ struct Solver {
         // Area and geometric volume use the same advected zero set as force.
         // The second post-PLS scan already measured this exact immutable phi.
         // Radius refresh/reseeding changes tracers only, not interface values.
-        if(!reuse_area||!capillary_reuse_enabled())capillary_reconstruct_area<<<cells_blocks(),BLOCK,0,stream>>>(p,f,capillary);
-        capillary_geometry<<<cells_blocks(),BLOCK,0,stream>>>(p,f,capillary);
+        if(!reuse_area||!capillary_reuse_enabled())reconstruct_area();
+        // The band-curvature allocation is scratch for the projected-Hessian method.
+        float* filtered=isolated_capillary_drop()?capillary_band_curvature.p:nullptr;
+        if(filtered)filter_curvature_field<<<cells_blocks(),BLOCK,0,stream>>>(p,capillary,filtered);
+        capillary_geometry<<<cells_blocks(),BLOCK,0,stream>>>(p,f,capillary,filtered);
     }
     CapillaryStats capillary_stats(){
         capillary_measure<<<cells_blocks(),BLOCK,0,stream>>>(p,capillary,capillary_blocks.p);
@@ -1073,7 +1272,7 @@ struct Solver {
         update_geometry(initial);update_capillary(surface);diag.initial_surface_energy_J=diag.surface_energy_J;update_particles(particle_stats(current.p,nullptr));
         initial_total_energy_J=total_energy_J;energy_absolute_floor_J=initial_total_energy_J==0?1e-12:0;
         max_volume_error_seen=0;max_interface_volume_error_seen=0;max_relative_total_energy_gain_seen=0;max_oriented_height_cells_seen=surface.fallback;max_tangent_height_cells_seen=surface.tangent;max_projected_hessian_cells_seen=surface.projected;
-        initialize_pls();
+        initialize_pls();drop_volume={};
     }
     unsigned read_pls_count(){
         unsigned count=0;check(cudaMemcpyAsync(&count,pls_count.p,sizeof count,cudaMemcpyDeviceToHost,stream),"read PLS count");sync();return count;
@@ -1102,21 +1301,39 @@ struct Solver {
         total_abs_pls_correction_volume_change=total_abs_pls_correction_area_change=0;
         update_pls(initial_state);
     }
-    void begin_pls_trial(float dt){
+    unsigned begin_pls_trial(float dt){
         invalidate_capillary_reuse();
         pending_pls={};clear(pls_counters.p,PLS_COUNTER_COUNT*sizeof(unsigned long long));
         clear(pls_negative_escaped.p,p.np);clear(pls_changed.p,p.nc);
         if(positive_count){
             clear(pls_positive_escaped.p,positive_count);
-            pls_advect_positive<<<(positive_count+BLOCK-1)/BLOCK,BLOCK,0,stream>>>(p,f,pls,current_phi.p,current_positive.p,work_positive.p,positive_count,dt);
+            // Each layer preserves every already valid face. Bound retries by
+            // the grid diameter, and keep nonfinite and collision failures fatal.
+            const unsigned diameter=p.nx+p.ny+p.nz;
+            for(unsigned extra=0;;){
+                const bool retry=extra<diameter;
+                pls_advect_positive<<<(positive_count+BLOCK-1)/BLOCK,BLOCK,0,stream>>>(p,f,pls,current_phi.p,current_positive.p,work_positive.p,positive_count,dt,retry);
+                unsigned bits=read_flags();
+                if(bits!=PLS_NEEDS_VELOCITY){
+                    if(bits&PLS_NEEDS_VELOCITY)bits=(bits&~PLS_NEEDS_VELOCITY)|LAB_FLIP_CAPILLARY_UNRESOLVED;
+                    return bits;
+                }
+                clear(flags.p,sizeof(unsigned));clear(pls_counters.p,PLS_COUNTER_COUNT*sizeof(unsigned long long));
+                if(config.scenario==1&&!p.nboxes&&extra>=4){
+                    extend_distant_tracer_velocities();extra=diameter;
+                }else{
+                    extend_interface_velocity(4);extra+=4;
+                }
+            }
         }
+        return read_flags();
     }
     CapillaryStats pls_geometry(const float* phi){
         invalidate_capillary_reuse();
         // Do NOT require a curvature root while measuring correction geometry:
         // the uncorrected intermediate field is precisely what PLS repairs.
         capillary_from_phi<<<cells_blocks(),BLOCK,0,stream>>>(p,f,capillary,phi);
-        capillary_reconstruct_area<<<cells_blocks(),BLOCK,0,stream>>>(p,f,capillary);
+        reconstruct_area();
         return capillary_stats();
     }
     void correct_pls_interface(){
@@ -1126,7 +1343,8 @@ struct Solver {
         check(cudaMemcpyAsync(pls_plus.p,next_phi.p,p.nc*sizeof(float),cudaMemcpyDeviceToDevice,stream),"initialize positive PLS candidate");
         // Both signs read the SAME immutable pre-correction phi. Geometric
         // radii remain the accepted radii until both escape tests have run.
-        pls_negative_correct<<<marker_blocks(),BLOCK,0,stream>>>(p,f,pls,next.p,current_negative_radius.p,next_phi.p);
+        classify_pls_interior<<<cells_blocks(),BLOCK,0,stream>>>(p,next_phi.p,pls_interior.p);
+        pls_negative_correct<<<marker_blocks(),BLOCK,0,stream>>>(p,f,pls,next.p,current_negative_radius.p,next_phi.p,pls_interior.p);
         if(positive_count)pls_positive_correct<<<(positive_count+BLOCK-1)/BLOCK,BLOCK,0,stream>>>(p,f,pls,work_positive.p,positive_count,next_phi.p);
         pls_merge<<<cells_blocks(),BLOCK,0,stream>>>(p,f,pls,next_phi.p);
         CapillaryStats after=pls_geometry(next_phi.p);
@@ -1135,8 +1353,37 @@ struct Solver {
         pending_pls.volume_change+=after.volume-before.volume;pending_pls.area_change+=after.area-before.area;pending_pls.passes++;
         post_pls_area_valid=pending_pls.passes==2;
     }
+    void correct_droplet_volume(){
+        const double target=diag.initial_interface_volume_m3,raw=pending_pls.after_volume[1],area=pending_pls.after_area[1];
+        if(!(target>0&&raw>0&&area>0)||!std::isfinite(raw)||!std::isfinite(area))return;
+        const double error=(raw-target)/target;
+        // An already out-of-limit trial goes directly to the volume gate.
+        if(std::abs(error)>config.volume_warning_fraction||std::abs(error)<.005)return;
+        // dV/dphi is approximately -area for a signed distance field. A
+        // transported phi can have a much smaller gradient near a stretched
+        // interface, so measure the resulting volume before committing it.
+        float shift=float(std::clamp((raw-target)/area,-.01*p.h,.01*p.h));
+        for(unsigned attempt=0;attempt<2;attempt++){
+            shift_interface_band<<<cells_blocks(),BLOCK,0,stream>>>(p,next_phi.p,phi_forward.p,shift);
+            const double measured=pls_geometry(phi_forward.p).volume;
+            const double fraction=(raw-measured)/(raw-target);
+            if(fraction>0 && fraction<=1){
+                std::swap(next_phi.p,phi_forward.p);
+                pending_pls.volume_offset_m=shift;
+                post_pls_area_valid=true;
+                return;
+            }
+            if(!(fraction>1)||!std::isfinite(fraction))break;
+            // Interpolate within the measured bracket. Aim halfway to the
+            // target to leave room for nonlinear variation of cut-cell area.
+            shift=float(.5*shift/fraction);
+        }
+        // Both candidates were measured in scratch. Keep the original phi
+        // and let final reconstruction recompute its matching area and volume.
+    }
     void finish_pls_trial(){
-        pls_negative_radius<<<marker_blocks(),BLOCK,0,stream>>>(p,f,next.p,next_phi.p,next_negative_radius.p);
+        classify_pls_interior<<<cells_blocks(),BLOCK,0,stream>>>(p,next_phi.p,pls_interior.p);
+        pls_negative_radius<<<marker_blocks(),BLOCK,0,stream>>>(p,f,next.p,next_phi.p,next_negative_radius.p,pls_interior.p);
         clear(pls_positive_slots.p,p.nc*sizeof(unsigned));clear(pls_count.p,sizeof(unsigned));
         check(cudaMemsetAsync(pls_positive_owner.p,0xff,size_t(27)*p.nc*sizeof(unsigned),stream),"initialize PLS deterministic slot owners");
         if(positive_count){
@@ -1171,17 +1418,48 @@ struct Solver {
             total_abs_pls_correction_area_change+=std::abs(s.after_area[pass]-s.before_area[pass]);
         }
     }
-    void advect_interface(float dt){
-        invalidate_capillary_reuse();
+    void extend_distant_tracer_velocities(){
+        const unsigned limit=p.nx+p.ny+p.nz,entries=limit+1;
+        if(!velocity_distance.p){
+            velocity_distance.alloc(3*p.nf);velocity_indices.alloc(3*p.nf);velocity_layer_counts.alloc(entries);
+            velocity_counts.resize(entries);velocity_offsets.resize(entries);
+        }
+        for(int axis=0;axis<3;axis++){
+            unsigned length=1+(axis==0?p.nx:(axis==1?p.ny:p.nz));
+            unsigned lines=3*(p.nf/length);
+            velocity_distance_lines<<<(lines+BLOCK-1)/BLOCK,BLOCK,0,stream>>>(p,f,velocity_distance.p,axis,limit+1);
+        }
+        clear(velocity_layer_counts.p,entries*sizeof(unsigned));
+        velocity_layer_indices<false><<<face_blocks(),BLOCK,0,stream>>>(p,f,velocity_distance.p,limit,velocity_layer_counts.p,nullptr);
+        check(cudaMemcpyAsync(velocity_counts.data(),velocity_layer_counts.p,entries*sizeof(unsigned),cudaMemcpyDeviceToHost,stream),"read velocity layer sizes");sync();
+        unsigned offset=0;
+        for(unsigned layer=0;layer<entries;layer++){velocity_offsets[layer]=offset;offset+=velocity_counts[layer];}
+        if(!offset)return;
+        check(cudaMemcpyAsync(velocity_layer_counts.p,velocity_offsets.data(),entries*sizeof(unsigned),cudaMemcpyHostToDevice,stream),"upload velocity layer offsets");
+        velocity_layer_indices<true><<<face_blocks(),BLOCK,0,stream>>>(p,f,velocity_distance.p,limit,velocity_layer_counts.p,velocity_indices.p);
+        // Both projections have identical valid face masks on this fixed
+        // material grid. Process each reachable face exactly once, after its
+        // donors. No averaging order or already-valid velocity changes.
+        for(unsigned layer=1;layer<entries;layer++)if(velocity_counts[layer]){
+            unsigned count=velocity_counts[layer];
+            extend_velocity_layer<<<(count+BLOCK-1)/BLOCK,BLOCK,0,stream>>>(p,f,velocity_distance.p,
+                velocity_indices.p+velocity_offsets[layer],count,layer);
+        }
+    }
+    void extend_interface_velocity(unsigned layers){
         // Extra air-band velocity support is capillary-only, after marker
         // transfer/advection. Already-valid values are never modified.
-        for(unsigned k=0;k<4;k++){
+        for(unsigned k=0;k<layers;k++){
             extrapolate<<<face_blocks(),BLOCK,0,stream>>>(p,f,velocity.p,valid.p,work_velocity.p,work_valid.p);
             std::swap(velocity.p,work_velocity.p);std::swap(valid.p,work_valid.p);f.velocity=velocity.p;f.work_velocity=work_velocity.p;f.valid=valid.p;f.work_valid=work_valid.p;
             extrapolate<<<face_blocks(),BLOCK,0,stream>>>(p,f,advection_start.p,advection_valid.p,old_velocity.p,old_valid.p);
             std::swap(advection_start.p,old_velocity.p);std::swap(advection_valid.p,old_valid.p);
             f.advection_start=advection_start.p;f.advection_valid=advection_valid.p;f.old_velocity=old_velocity.p;f.old_valid=old_valid.p;
         }
+    }
+    void advect_interface(float dt){
+        invalidate_capillary_reuse();
+        extend_interface_velocity(4);
         levelset_seed_band<<<cells_blocks(),BLOCK,0,stream>>>(p,current_phi.p,phi_band.p);
         for(unsigned k=0;k<6;k++){
             levelset_expand_band<<<cells_blocks(),BLOCK,0,stream>>>(p,phi_band.p,phi_band_work.p);std::swap(phi_band.p,phi_band_work.p);
@@ -1212,7 +1490,21 @@ struct Solver {
     }
     Stats grid_stats(bool projected){measure_grid<<<cells_blocks(),BLOCK,0,stream>>>(p,f,stats_blocks.p,projected);return collect_stats(cells_blocks());}
     Stats particle_stats(const Particle* a,const unsigned* counts){measure_particles<<<marker_blocks(),BLOCK,0,stream>>>(p,a,a==current.p?current_affine.p:next_affine.p,counts,marker_mass,stats_blocks.p);return collect_stats(marker_blocks());}
-    Stats wall_stats(){measure_wall<<<face_blocks(),BLOCK,0,stream>>>(p,f,stats_blocks.p);return collect_stats(face_blocks());}
+    Stats wall_stats(V* components=nullptr){
+        unsigned blocks=(p.nf+BLOCK-1)/BLOCK;
+        const bool valid_speed_only=components&&config.scenario==1&&config.surface_tension_n_m>0;
+        measure_wall<<<dim3(blocks,3),BLOCK,0,stream>>>(p,f,stats_blocks.p,valid_speed_only);
+        finish_stats<<<3,BLOCK,0,stream>>>(stats_blocks.p,blocks,stats_result.p);
+        Stats axis[3];
+        check(cudaMemcpyAsync(axis,stats_result.p,sizeof axis,cudaMemcpyDeviceToHost,stream),"read FLIP face extrema");sync();
+        if(components)*components=V{axis[0].max_speed,axis[1].max_speed,axis[2].max_speed};
+        Stats result=empty_stats();
+        for(const Stats& a:axis){
+            result.max_speed=std::max(result.max_speed,a.max_speed);
+            result.max_wall=std::max(result.max_wall,a.max_wall);result.invalid|=a.invalid;
+        }
+        return result;
+    }
     void update_geometry(const Stats& s){
         diag.active_cells=s.active;diag.deposited_volume_m3=s.deposited;diag.reconstructed_volume_m3=s.reconstructed;
         diag.relative_volume_error=diag.initial_reconstructed_volume_m3>0?(s.reconstructed/diag.initial_reconstructed_volume_m3-1):0;diag.max_fraction=s.max_fraction;
@@ -1238,10 +1530,13 @@ struct Solver {
     double effective_pressure_tolerance()const{return config.surface_tension_n_m>0?std::min(config.pressure_tolerance,1e-7):config.pressure_tolerance;}
     void reduce(int mode){reduce_pcg<<<cells_blocks(),BLOCK,0,stream>>>(p,f,reductions.p,mode);finish_pcg<<<1,BLOCK,0,stream>>>(reductions.p,cells_blocks(),scalar.p,mode,effective_pressure_tolerance());}
     Scalar read_scalar(){Scalar s;check(cudaMemcpyAsync(&s,scalar.p,sizeof s,cudaMemcpyDeviceToHost,stream),"read FLIP pressure convergence");sync();return s;}
-    void prepare_pressure(double dt,bool with_capillary=false){
+    void prepare_pressure(double dt,bool with_capillary=false,bool reuse_components=false,float* beginning=nullptr,const float* accepted_force=nullptr){
         clear(component_sum.p,p.nc*sizeof(double));clear(component_abs.p,p.nc*sizeof(double));
-        connect_cells<<<cells_blocks(),BLOCK,0,stream>>>(p,f);label_components<<<cells_blocks(),BLOCK,0,stream>>>(p,f);
-        if(with_capillary&&config.surface_tension_n_m>0)assemble_capillary<<<cells_blocks(),BLOCK,0,stream>>>(p,f,capillary,dt,config.surface_tension_n_m);
+        if(!reuse_components){
+            connect_cells<<<cells_blocks(),BLOCK,0,stream>>>(p,f);
+            label_components<<<cells_blocks(),BLOCK,0,stream>>>(p,f);
+        }
+        if(with_capillary&&config.surface_tension_n_m>0)assemble_capillary<<<cells_blocks(),BLOCK,0,stream>>>(p,f,capillary,dt,config.surface_tension_n_m,beginning,accepted_force);
         else assemble<<<cells_blocks(),BLOCK,0,stream>>>(p,f,dt);
         check_compatibility<<<cells_blocks(),BLOCK,0,stream>>>(p,f);
 #if defined(LAB_FLIP_MULTIGRID)
@@ -1252,7 +1547,12 @@ struct Solver {
     }
     void launch_pcg_iterations(unsigned count){
         for(unsigned k=0;k<count;k++){
+#if defined(LAB_FLIP_MULTIGRID) && defined(LAB_FLIP_OCCUPIED_SURFACE)
+            pcg_search_product<<<cells_blocks(),BLOCK,0,stream>>>(p,f,multigrid.levels[0].stencil,scalar.p,reductions.p);
+            finish_pcg<<<1,BLOCK,0,stream>>>(reductions.p,cells_blocks(),scalar.p,1,effective_pressure_tolerance());
+#else
             apply_matrix<<<cells_blocks(),BLOCK,0,stream>>>(p,f,search.p,product.p);reduce(1);
+#endif
             update_pcg<<<cells_blocks(),BLOCK,0,stream>>>(p,f,scalar.p);
 #if defined(LAB_FLIP_MULTIGRID)
             multigrid.cycle(0,scalar.p);
@@ -1260,14 +1560,22 @@ struct Solver {
             reduce(2);update_search<<<cells_blocks(),BLOCK,0,stream>>>(p,f,scalar.p);
         }
     }
-    Scalar solve_assembled(){
-        apply_matrix<<<cells_blocks(),BLOCK,0,stream>>>(p,f,pressure.p,product.p);initialize_pcg<<<cells_blocks(),BLOCK,0,stream>>>(p,f);
+    Scalar start_pcg(bool zero_guess){
+        if(!zero_guess)apply_matrix<<<cells_blocks(),BLOCK,0,stream>>>(p,f,pressure.p,product.p);
+        initialize_pcg<<<cells_blocks(),BLOCK,0,stream>>>(p,f,zero_guess);
 #if defined(LAB_FLIP_MULTIGRID)
         multigrid.cycle();
         check(cudaMemcpyAsync(search.p,z.p,p.nc*sizeof(double),cudaMemcpyDeviceToDevice,stream),"initialize multigrid PCG search");
 #endif
-        reduce(0);
-        Scalar s=read_scalar();unsigned iterations=0;
+        reduce(0);return read_scalar();
+    }
+    Scalar solve_assembled(bool zero_guess=false){
+        Scalar s=start_pcg(zero_guess);
+        // Discard a warm start if zero gives a smaller initial residual.
+        if(!zero_guess&&!s.invalid&&s.rr>s.bb){
+            clear(pressure.p,p.nc*sizeof(double));s=start_pcg(true);
+        }
+        unsigned iterations=0;
         while(!s.converged&&!s.invalid&&iterations<config.pressure_max_iterations){
             unsigned count=std::min(8u,config.pressure_max_iterations-iterations);
 #if defined(LAB_FLIP_PCG_GRAPH)
@@ -1288,7 +1596,11 @@ struct Solver {
         apply_matrix<<<cells_blocks(),BLOCK,0,stream>>>(p,f,pressure.p,product.p);true_residual<<<cells_blocks(),BLOCK,0,stream>>>(p,f);reduce(0);s=read_scalar();s.iterations=performed;s.invalid|=invalid;
         return s;
     }
-    Scalar solve_pressure(double dt,bool with_capillary=false){prepare_pressure(dt,with_capillary);return solve_assembled();}
+    Scalar solve_pressure(double dt,bool with_capillary=false,bool reuse_components=false){
+        float* seed=with_capillary&&reuse_components?beginning_pressure.p:nullptr;
+        prepare_pressure(dt,with_capillary,reuse_components,seed,diag.total_substeps?accepted_force_pressure.p:nullptr);
+        return solve_assembled(!seed);
+    }
     void warning(unsigned bits){diag.status_flags|=bits;if(first_warning_time<0){first_warning_time=diag.time_s;first_warning_flags=bits;}}
     std::string particle_failure_context(){
         FailureProbe probe;unsigned reasons[6];
@@ -1333,6 +1645,7 @@ struct Solver {
         try{
             for(unsigned step=0;step<steps;step++){
                 double remaining=config.base_dt_s;diag.last_substeps=0;
+                unsigned surface_retries=0;
                 while(remaining>config.base_dt_s*1e-12){
                     if(diag.last_substeps>=config.max_substeps){diag.timestep_cap_hits++;warning(LAB_FLIP_STEP_LIMIT);throw std::runtime_error("FLIP timestep needs more than max_substeps; no oversized step accepted");}
                     double dt=std::min({remaining,diag.advective_dt_s,diag.gravity_dt_s,diag.viscous_dt_s});
@@ -1362,7 +1675,8 @@ struct Solver {
                         if(config.surface_tension_n_m>0){
                             accepted_capillary_geometry_valid=true;accepted_capillary_geometry_substep=diag.total_substeps;
                         }
-                        project_faces<<<face_blocks(),BLOCK,0,stream>>>(p,f,dt);Stats start_projection=grid_stats(true),start_walls=wall_stats();
+                        V start_components{},end_components{};
+                        project_faces<<<face_blocks(),BLOCK,0,stream>>>(p,f,dt);Stats start_projection=grid_stats(true),start_walls=wall_stats(&start_components);
                         if(dt*start_projection.max_div>1e-4||start_projection.invalid||start_walls.invalid||start_walls.max_wall>0){warning(LAB_FLIP_DIVERGENCE_LIMIT|start_projection.invalid|start_walls.invalid);throw std::runtime_error("FLIP beginning-field divergence/wall flux failed; trial rolled back");}
                         extrapolate_velocity();
                         check(cudaMemcpyAsync(advection_start.p,velocity.p,3*p.nf*sizeof(float),cudaMemcpyDeviceToDevice,stream),"save projected FLIP advection start");
@@ -1372,12 +1686,12 @@ struct Solver {
                         apply_body_forces<<<face_blocks(),BLOCK,0,stream>>>(p,f,float(dt));std::swap(velocity.p,work_velocity.p);f.velocity=velocity.p;f.work_velocity=work_velocity.p;
                         // The beginning projection removes transfer divergence
                         // only. Apply the physical capillary impulse ONCE here.
-                        pressure_result=solve_pressure(dt,true);relative=std::sqrt(pressure_result.rr/std::max(pressure_result.bb,1e-30));
+                        pressure_result=solve_pressure(dt,true,true);relative=std::sqrt(pressure_result.rr/std::max(pressure_result.bb,1e-30));
                         unsigned bits=read_flags();if(!pressure_result.converged||pressure_result.invalid)bits|=LAB_FLIP_PRESSURE_NOT_CONVERGED;
                         if(bits){warning(bits);throw std::runtime_error("FLIP pressure solve failed its true residual or component compatibility gate; trial rolled back");}
                         if(config.surface_tension_n_m>0)project_capillary_faces<<<face_blocks(),BLOCK,0,stream>>>(p,f,capillary,dt,config.surface_tension_n_m);
                         else project_faces<<<face_blocks(),BLOCK,0,stream>>>(p,f,dt);
-                        projection=grid_stats(true);walls=wall_stats();
+                        projection=grid_stats(true);walls=wall_stats(&end_components);
                         if(dt*projection.max_div>1e-4||projection.invalid||walls.invalid||walls.max_wall>0){warning(LAB_FLIP_DIVERGENCE_LIMIT|projection.invalid|walls.invalid);throw std::runtime_error("FLIP final projected divergence/wall flux failed; trial rolled back");}
                         // Each trilinear component is bounded by the largest
                         // face magnitude (odd ghosts preserve its magnitude).
@@ -1385,6 +1699,8 @@ struct Solver {
                         relative=std::max(relative,start_relative);pressure_result.iterations+=start_result.iterations;
                         projection.max_div=std::max(projection.max_div,start_projection.max_div);
                         double grid_speed_bound=std::sqrt(3.0)*std::max(walls.max_speed,start_walls.max_speed);
+                        if(config.scenario==1&&config.surface_tension_n_m>0)
+                            grid_speed_bound=rt0_transport_speed_bound(start_components,end_components);
                         if(dt*grid_speed_bound>config.cfl_factor*p.h){dt*=.5;continue;}
 #if defined(LAB_FLIP_GRID_CFL_HINT)
                         next_grid_hint=grid_speed_bound>0?.9*config.cfl_factor*p.h/grid_speed_bound:1e30;
@@ -1395,22 +1711,23 @@ struct Solver {
                         check(cudaMemcpyAsync(&trial_air,advection_air_count.p,sizeof trial_air,cudaMemcpyDeviceToHost,stream),"read FLIP advection support count");
                         bits=read_flags()|moved.invalid;
                         double trial_energy=closed_energy(moved);
-                        if(config.surface_tension_n_m==0&&(!std::isfinite(trial_energy)||trial_energy>1.01*initial_total_energy_J+energy_absolute_floor_J)){
-                            warning(LAB_FLIP_ENERGY_LIMIT);throw std::runtime_error("FLIP/APIC closed-system total energy exceeds initial+1%; trial rolled back");
+                        if(config.surface_tension_n_m==0&&(!std::isfinite(trial_energy)||trial_energy>1.01*initial_total_energy_J+interaction_work_J+energy_absolute_floor_J)){
+                            warning(LAB_FLIP_ENERGY_LIMIT);throw std::runtime_error("FLIP/APIC closed-system total energy exceeds initial+1% plus external work; trial rolled back");
                         }
                         if(dt*moved.max_speed>config.cfl_factor*p.h){dt*=.5;continue;}
                         if(bits){warning(bits);throw std::runtime_error("FLIP particle interpolation/collision trial failed; markers and clock rolled back"+particle_failure_context());}
                         if(config.surface_tension_n_m>0){
                             advect_interface(float(dt));bits=read_flags();
-                            if(bits){warning(bits);throw std::runtime_error("FLIP persistent interface transport lacks valid band support; trial rolled back");}
-                            begin_pls_trial(float(dt));bits=read_flags();
-                            if(bits){warning(bits);throw std::runtime_error("FLIP positive PLS tracer transport failed; trial rolled back");}
+                            if(bits){warning(bits);throw std::runtime_error("Could not transport the liquid surface using the available grid velocities; last accepted state retained");}
+                            bits=begin_pls_trial(float(dt));
+                            if(bits){warning(bits);throw std::runtime_error("Could not advance an air-side surface tracer; last accepted state retained");}
                             correct_pls_interface();bits=read_flags();
                             if(bits){warning(bits);throw std::runtime_error("FLIP first PLS correction failed; trial rolled back");}
                             maintain_interface_distance();bits=read_flags();
                             if(bits){warning(bits);throw std::runtime_error("FLIP interface-preserving distance maintenance failed; trial rolled back");}
                             correct_pls_interface();bits=read_flags();
                             if(bits){warning(bits);throw std::runtime_error("FLIP second PLS correction failed; trial rolled back");}
+                            if(isolated_capillary_drop())correct_droplet_volume();
                             finish_pls_trial();bits=read_flags();
                             if(bits){warning(bits);throw std::runtime_error("FLIP PLS tracer replenishment failed; trial rolled back");}
                         }
@@ -1424,17 +1741,46 @@ struct Solver {
                             double interface_error=trial_surface.volume/diag.initial_interface_volume_m3-1;
                             if(!(trial_surface.volume>0)||!std::isfinite(interface_error)||std::abs(interface_error)>config.volume_warning_fraction)bits|=LAB_FLIP_VOLUME_WARNING;
                             trial_energy+=config.surface_tension_n_m*trial_surface.area;
-                            if(!std::isfinite(trial_energy)||trial_energy>1.01*initial_total_energy_J+energy_absolute_floor_J){
-                                warning(LAB_FLIP_ENERGY_LIMIT);throw std::runtime_error("FLIP/APIC kinetic+gravitational+surface energy exceeds initial+1%; trial rolled back");
+                            if(!std::isfinite(trial_energy)||trial_energy>1.01*initial_total_energy_J+interaction_work_J+energy_absolute_floor_J){
+                                warning(LAB_FLIP_ENERGY_LIMIT);throw std::runtime_error("FLIP/APIC kinetic+gravitational+surface energy exceeds initial+1% plus external work; trial rolled back");
                             }
                         }
                         volume_error=volume.reconstructed/diag.initial_reconstructed_volume_m3-1;
-                        if(std::abs(volume_error)>config.volume_warning_fraction)bits|=LAB_FLIP_VOLUME_WARNING;
+                        if(!std::isfinite(volume_error)||std::abs(volume_error)>config.volume_warning_fraction)bits|=LAB_FLIP_VOLUME_WARNING;
                         if(!volume.active)bits|=LAB_FLIP_UNSUPPORTED_CELL;
-                        if(bits){warning(bits);throw std::runtime_error("FLIP provisional reconstructed volume/support failed; trial rolled back");}
+                        if(bits){
+                            if(bits&LAB_FLIP_CAPILLARY_UNRESOLVED){
+                                unsigned failures[3]{};
+                                check(cudaMemcpyAsync(failures,capillary_crossing_failures.p,sizeof failures,cudaMemcpyDeviceToHost,stream),"read surface reconstruction failures");sync();
+                                // Near pinch-off a provisional advection can skip a resolved
+                                // crossing. Retry from the accepted markers, tracers and phi.
+                                // Every smaller trial still needs a measured pressure boundary.
+                                if(bits==LAB_FLIP_CAPILLARY_UNRESOLVED&&failures[0]&&!failures[1]&&!failures[2]&&surface_retries<4&&attempt+1<16){
+                                    ++surface_retries;dt*=.5;continue;
+                                }
+                                warning(bits);
+                                if(failures[0])throw std::runtime_error("No resolved liquid surface crossing at a pressure boundary; last accepted state retained");
+                                if(failures[1]||failures[2])throw std::runtime_error("Could not measure curvature at a liquid surface crossing; last accepted state retained");
+                            }else warning(bits);
+                            if(bits==LAB_FLIP_VOLUME_WARNING){
+                                char reason[300];
+                                if(config.surface_tension_n_m>0){
+                                    double interface_error=trial_surface.volume/diag.initial_interface_volume_m3-1;
+                                    std::snprintf(reason,sizeof reason,"Volume limit %.3f%% exceeded in trial: geometric interface %+.4f%%, marker-CIC %+.4f%%. Last accepted state retained.",
+                                        100*config.volume_warning_fraction,100*interface_error,100*volume_error);
+                                }else{
+                                    std::snprintf(reason,sizeof reason,"Marker-CIC volume drift %+.4f%% exceeded the %.3f%% limit in trial. Last accepted state retained.",
+                                        100*volume_error,100*config.volume_warning_fraction);
+                                }
+                                throw std::runtime_error(reason);
+                            }
+                            throw std::runtime_error("FLIP provisional reconstructed volume/support failed; trial rolled back");
+                        }
                         accepted=true;break;
                     }
                     if(!accepted){diag.timestep_cap_hits++;warning(LAB_FLIP_STEP_LIMIT);throw std::runtime_error("FLIP provisional CFL did not resolve in16 retries; trial rolled back");}
+                    if(config.surface_tension_n_m>0)
+                        store_force_pressure<<<cells_blocks(),BLOCK,0,stream>>>(p.nc,pressure.p,beginning_pressure.p,accepted_force_pressure.p);
                     std::swap(current.p,next.p);diag.time_s+=dt;remaining-=dt;diag.last_dt_s=dt;diag.last_substeps++;diag.total_substeps++;
                     std::swap(current_affine.p,next_affine.p);
                     if(config.surface_tension_n_m>0){
@@ -1449,9 +1795,17 @@ struct Solver {
                     diag.pressure_iterations=pressure_result.iterations;diag.pressure_iterations_total+=pressure_result.iterations;
                     diag.pressure_relative_residual=relative;diag.max_divergence_s_inv=projection.max_div;diag.rms_divergence_s_inv=std::sqrt(projection.div2/std::max(1u,projection.active));
                     diag.max_wall_normal_speed_m_s=walls.max_wall;diag.collision_corrections+=moved.collisions;update_geometry(volume);
+                    if(isolated_capillary_drop()){
+                        const double raw=pending_pls.after_volume[1];
+                        drop_volume.raw_relative_error=raw/diag.initial_interface_volume_m3-1;
+                        drop_volume.max_abs_raw_relative_error=std::max(drop_volume.max_abs_raw_relative_error,std::abs(drop_volume.raw_relative_error));
+                        drop_volume.phi_offset_m=pending_pls.volume_offset_m;
+                        drop_volume.volume_change_m3=drop_volume.phi_offset_m!=0?trial_surface.volume-raw:0;
+                        drop_volume.net_volume_change_m3+=drop_volume.volume_change_m3;
+                    }
                     if(config.surface_tension_n_m>0){update_capillary(trial_surface);max_interface_volume_error_seen=std::max(max_interface_volume_error_seen,std::abs(diag.relative_interface_volume_error));}
                     update_particles(moved);
-                    if(initial_total_energy_J>0)max_relative_total_energy_gain_seen=std::max(max_relative_total_energy_gain_seen,(total_energy_J-initial_total_energy_J)/initial_total_energy_J);
+                    if(initial_total_energy_J>0)max_relative_total_energy_gain_seen=std::max(max_relative_total_energy_gain_seen,(total_energy_J-interaction_work_J-initial_total_energy_J)/initial_total_energy_J);
                     max_dimensionless_divergence_seen=std::max(max_dimensionless_divergence_seen,dt*projection.max_div);
                     max_projection_relative_residual_seen=std::max(max_projection_relative_residual_seen,relative);max_volume_error_seen=std::max(max_volume_error_seen,std::abs(volume_error));
                 }
@@ -1471,14 +1825,41 @@ struct Solver {
 extern "C" int lab_flip_create(const LabFlipConfig* c,void** handle,char* error,size_t cap){
     if(handle)*handle=nullptr;try{require(c&&handle,"null FLIP configuration/handle");require(c->abi_version==2,"unsupported FLIP ABI");auto s=std::make_unique<Solver>(*c);*handle=s.release();return 0;}catch(const std::exception& e){return failure(error,cap,e.what());}catch(...){return failure(error,cap,"unknown FLIP creation failure");}
 }
+extern "C" int lab_flip_impulse(void* handle,const double* center,const double* direction,char* error,size_t cap){
+    try {
+        auto* s=static_cast<Solver*>(handle);
+        require(s && !s->failed,"liquid solver unavailable");
+        auto impulse=make_liquid_impulse(s->config,center,direction,.24);
+        double before=s->diag.kinetic_energy_J;
+        apply_liquid_impulse<<<s->marker_blocks(),BLOCK,0,s->stream>>>(s->current.p,s->p.np,impulse);
+        // Positions and affine velocities are fixed during the kick. The signed
+        // change in kinetic energy is exactly the work supplied by the brush.
+        s->update_particles(s->particle_stats(s->current.p,nullptr));
+        s->interaction_work_J+=s->diag.kinetic_energy_J-before;
+        return 0;
+    } catch(const std::exception& e){return failure(error,cap,e.what());}
+}
 extern "C" int lab_flip_advance(void* handle,uint32_t steps,LabFlipDiagnostics* out,char* error,size_t cap){
     auto* s=static_cast<Solver*>(handle);try{require(s&&out,"null FLIP handle/diagnostics");s->advance(steps);*out=s->diag;return 0;}catch(const std::exception& e){if(s&&out)*out=s->diag;return failure(error,cap,e.what());}catch(...){if(s&&out)*out=s->diag;return failure(error,cap,"unknown FLIP advance failure");}
 }
 extern "C" int lab_flip_diagnostics(void* handle,LabFlipDiagnostics* out,char* error,size_t cap){
     try{require(handle&&out,"null FLIP handle/diagnostics");*out=static_cast<Solver*>(handle)->diag;return 0;}catch(const std::exception& e){return failure(error,cap,e.what());}catch(...){return failure(error,cap,"unknown FLIP diagnostic failure");}
 }
+extern "C" int lab_flip_drop_volume(void* handle,LabDropVolumeDiagnostics* out,char* error,size_t cap){
+    try{require(handle&&out,"null drop-volume diagnostics");*out=static_cast<Solver*>(handle)->drop_volume;return 0;}
+    catch(const std::exception& e){return failure(error,cap,e.what());}
+}
 extern "C" int lab_flip_sample(void* handle,uint32_t capacity,float* out,uint32_t* written,char* error,size_t cap){
     if(written)*written=0;try{require(handle,"null FLIP handle");static_cast<Solver*>(handle)->sample(capacity,out,written);return 0;}catch(const std::exception& e){return failure(error,cap,e.what());}catch(...){return failure(error,cap,"unknown FLIP sample failure");}
+}
+extern "C" int lab_flip_surface(void* handle,unsigned char* out,size_t cells,char* error,size_t cap){
+    try{
+        auto* s=static_cast<Solver*>(handle);
+        require(s&&out&&s->config.surface_tension_n_m>0&&cells==s->p.nc,"invalid capillary preview grid");
+        auto* packed=reinterpret_cast<unsigned char*>(s->samples.p);
+        pack_surface_distance<<<s->cells_blocks(),BLOCK,0,s->stream>>>(s->current_phi.p,s->p.nc,s->p.h,packed);
+        check(cudaMemcpyAsync(out,packed,cells,cudaMemcpyDeviceToHost,s->stream),"download capillary preview");s->sync();return 0;
+    }catch(const std::exception& e){return failure(error,cap,e.what());}catch(...){return failure(error,cap,"unknown capillary preview failure");}
 }
 extern "C" void lab_flip_destroy(void* handle){delete static_cast<Solver*>(handle);}
 extern "C" int lab_flip_geometry(const LabFlipConfig* c,uint32_t capacity,double* out,uint32_t* written,char* error,size_t cap){

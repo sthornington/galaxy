@@ -139,7 +139,10 @@ pub fn limitations(config: &LabConfig) -> Vec<&'static str> {
         if c.surface_tension_n_m > 0.0 {
             limitations.push("Experimental capillary pressure boundary using a persistent level-set interface transported with the projected flow and locally corrected by escaped liquid and air-side geometric tracers. These corrections change the interface but do not add or remove material mass; their area and volume changes are reported. Curvature is evaluated on the evolving interface, not imposed from an analytic shape. Coarse pressure-boundary location and topology changes introduce error; splash morphology and thin jets are not quantitatively validated.");
             limitations.push("The projected-Hessian curvature stencil has known errors across oblique air gaps two and four grid cells wide. Close sheets and merging necks remain resolution-limited even when pressure, mass and volume checks pass. Surface roots are selected from bounded rays and local grid-edge crossings, not an exact closest-point solve.");
-            limitations.push("Surface energy and liquid interface volume are measured from the evolving level set. Transport and local particle corrections are not exactly volume-conservative; geometric volume drift is checked separately from fixed marker mass and the clipped marker-inventory proxy. Distance-field maintenance pins the current zero-surface geometry and repairs only its surrounding values; unlike particle correction, this maintenance cannot move the zero set. No global radius or volume restoration is applied.");
+            limitations.push("Surface energy and liquid interface volume are measured from the evolving level set. Transport and local particle corrections are not exactly volume-conservative; geometric volume drift is checked separately from fixed marker mass and the clipped marker-inventory proxy. Distance-field maintenance pins the current zero-surface geometry and repairs only its surrounding values; unlike particle correction, this maintenance cannot move the zero set.");
+            if c.scenario == 3 {
+                limitations.push("The isolated droplet filters grid-scale noise in the capillary force and applies bounded level-set volume feedback. Diagnostics report both the raw volume error and the signed correction. Total volume control does not ensure local accuracy after breakup.");
+            }
             limitations.push("Closed solid walls use a fixed 90-degree reflected scalar contact condition, not a calibrated milk/wetting model. Milk-like density, viscosity and surface tension are a Newtonian approximation.");
         } else {
             limitations.push("Surface tension is disabled; this gravity/inertial baseline is not a capillary milk-drop or noncoalescing rebound model.");
@@ -185,11 +188,12 @@ fn preset(
             limitations.push("Only the balanced configuration is exposed during initial numerical acceptance; no full-horizon or refined-grid validation is implied by successful initialization.");
             false
         }
-        "drop-impact-flip" | "capillary-drop-flip" => {
+        "drop-impact-flip" => {
+            limitations.push("Fast uses 1 mm pressure cells. Balanced uses 0.75 mm cells and resolves finer splash detail. Both release the same drop from 60 mm above the pool.");
+            false
+        }
+        "capillary-drop-flip" => {
             limitations.push("Only the balanced incompressible capillary configuration is offered; custom/refined cases require independent complete-trajectory validation.");
-            if id == "drop-impact-flip" {
-                limitations.push("The drop now starts with 60 mm clearance above the pool, rather than 21 mm. Earlier lower-drop trajectory checks do not validate this stronger impact or its jet shape. Numerical failures stop the run rather than accepting an unresolved step.");
-            }
             false
         }
         "gravity-maze" => {
@@ -207,6 +211,16 @@ fn preset(
         label: "Balanced",
         config: config.clone(),
     }];
+    if let LabConfig::LiquidFlip(mut fast) = config.clone()
+        && id == "drop-impact-flip"
+    {
+        fast.spacing_m = 0.001;
+        resolutions.push(Resolution {
+            id: "fast",
+            label: "Fast · 1 mm cells",
+            config: LabConfig::LiquidFlip(fast),
+        });
+    }
     if refinement_available && refined.validate().is_ok() {
         resolutions.push(Resolution {
             id: "high",
